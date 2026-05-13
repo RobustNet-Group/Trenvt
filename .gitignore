@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+
+# Editor
+.vscode/
+.idea/
+
+# Test / benchmark outputs (commit results in doc/ instead)
+*.out
+*.json.tmp
+
+# Don't track the (root-owned) bundle artifacts — built by scripts/setup_bundle.sh
+/var/
+
+# Local Claude state (not part of the project)
+.claude/
