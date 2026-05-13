@@ -1,0 +1,589 @@
+"""Branching env controller.
+
+The Controller is the only stateful component. It owns:
+  - the live env-instances dict (host PIDs, leaf snapshot pointers)
+  - an asyncio.Lock that serializes every CRIU operation
+  - references to the Mechanism (shell-outs) and Store (sqlite)
+
+It is unaware of HTTP. The FastAPI layer in api.py is a thin translation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .mechanism import (
+    DumpResult,
+    ExecResult,
+    Mechanism,
+    MechanismError,
+    RestoreResult,
+)
+from .store import EnvInstance, Snapshot, Store, _now_iso, new_id
+
+
+@dataclass
+class LiveEnv:
+    """In-memory view of a running env-instance."""
+    env_id: str
+    host_pid: int
+    leaf_snapshot_id: str
+    runc_id: str | None = None          # set only for the original-runc-run env
+    bundle_rootfs: str = ""              # cached so we don't re-resolve per turn
+    needs_trust_parent_next: bool = False  # set after restore; the next dump
+                                            # on this env passes --trust-parent
+                                            # (one-shot, then cleared)
+
+
+@dataclass
+class TurnResult:
+    snapshot_id: str
+    stdout: str
+    stderr: str
+    exit_code: int
+    dump_bytes: int
+    exec_ms: float
+    checkpoint_ms: float
+
+
+@dataclass
+class PyTurnResult:
+    snapshot_id: str
+    stdout: str
+    stderr: str
+    error: str | None
+    vars: dict[str, str]
+    dump_bytes: int
+    exec_ms: float
+    checkpoint_ms: float
+    tool_result: object | None = None   # raw structured value for tool calls
+
+
+@dataclass
+class CreateResult:
+    """Result of create_env, with timing breakdown surfaced for both code
+    paths (root and branch)."""
+    env: "EnvInstance"
+    snapshot: "Snapshot"
+    restore_ms: float | None        # None for fresh-root; set for branch
+    checkpoint_ms: float            # always — the initial dump time
+
+
+@dataclass
+class SwitchResult:
+    """Result of switch_env: atomically dump-old + restore-new in parallel."""
+    new_env: "EnvInstance"
+    new_root_snapshot: "Snapshot"
+    old_leaf_snapshot: "Snapshot"
+    dump_ms: float
+    restore_ms: float
+    post_restore_dump_ms: float
+    parallel_wall_ms: float        # max(dump_old, restore_new + post_dump)
+
+
+class ControllerError(RuntimeError):
+    pass
+
+
+class Controller:
+    def __init__(
+        self,
+        nodes_dir: str = "/var/lib/treeenv/nodes",
+        db_path: str = "/var/lib/treeenv/treeenv.db",
+        mechanism: Mechanism | None = None,
+    ) -> None:
+        self.nodes_dir = nodes_dir
+        Path(nodes_dir).mkdir(parents=True, exist_ok=True)
+        self.store = Store(db_path)
+        self.mech = mechanism or Mechanism()
+        self.live: dict[str, LiveEnv] = {}
+        self.lock = asyncio.Lock()
+
+    # ---------------- helpers ----------------
+
+    def _node_dir(self, snapshot_id: str) -> tuple[str, str]:
+        base = Path(self.nodes_dir) / snapshot_id
+        image = base / "criu"
+        work = base / "work"
+        return str(image), str(work)
+
+    def _bundle_rootfs(self, bundle_path: str) -> str:
+        return os.path.join(bundle_path, "rootfs")
+
+    # ---------------- env-instance lifecycle ----------------
+
+    async def create_env(
+        self, bundle_path: str, from_snapshot: str | None = None,
+        lazy_pages: bool = False,
+    ) -> CreateResult:
+        """Create a new env-instance, either from scratch (runc run + initial dump)
+        or branched from an existing snapshot (criu restore + initial dump)."""
+        async with self.lock:
+            env_id = new_id("env")
+            restore_ms: float | None = None
+            if from_snapshot is None:
+                # --- fresh root: runc run, then dump ---
+                runc_id = f"ctn-{env_id}"
+                pidfile = f"/tmp/{runc_id}.pid"
+                host_pid = self.mech.runc_run_detached(runc_id, bundle_path, pidfile)
+                snap = await self._dump(
+                    env_id, host_pid, parent_snap=None, kind="root",
+                    bundle_path=bundle_path,
+                )
+                self.live[env_id] = LiveEnv(
+                    env_id=env_id,
+                    host_pid=host_pid,
+                    leaf_snapshot_id=snap.id,
+                    runc_id=runc_id,
+                    bundle_rootfs=self._bundle_rootfs(bundle_path),
+                )
+                env = EnvInstance(
+                    id=env_id,
+                    bundle_path=bundle_path,
+                    root_snapshot_id=snap.id,
+                    branched_from=None,
+                    created_at=_now_iso(),
+                )
+            else:
+                # --- branch: restore from the given snapshot, take initial dump ---
+                # Snapshots carry their own bundle_path, so they remain restorable
+                # even if the env-instance that created them has been deleted.
+                parent = self.store.get_snapshot(from_snapshot)
+                if parent is None:
+                    raise ControllerError(f"snapshot not found: {from_snapshot}")
+                bundle_path = parent.bundle_path
+                bundle_rootfs = self._bundle_rootfs(bundle_path)
+                pidfile = f"/tmp/{env_id}-restore.pid"
+                _image, work = self._node_dir(parent.id)
+                # Use a per-restore work dir so concurrent siblings don't collide.
+                restore_work = f"{work}-restore-{env_id}"
+                restore = self.mech.criu_restore(
+                    image_dir=parent.image_dir,
+                    work_dir=restore_work,
+                    bundle_rootfs=bundle_rootfs,
+                    pidfile=pidfile,
+                    lazy_pages=lazy_pages,
+                )
+                restore_ms = restore.duration_ms
+                # Reset softdirty so the immediate post-restore dump can
+                # be a true incremental against parent (combined with
+                # --trust-parent on the dump itself).
+                self.mech.clear_softdirty(restore.host_pid)
+                # The branch's initial snapshot is taken immediately after restore.
+                # Pass trust_parent=True so CRIU's detect_pid_reuse() check is
+                # bypassed and this first post-restore dump can be a true
+                # incremental delta against the parent (rather than the ~MB-scale
+                # full-fallback that v0 paid).
+                snap = await self._dump(
+                    env_id, restore.host_pid, parent_snap=parent, kind="root",
+                    bundle_path=bundle_path, trust_parent=True,
+                )
+                self.live[env_id] = LiveEnv(
+                    env_id=env_id,
+                    host_pid=restore.host_pid,
+                    leaf_snapshot_id=snap.id,
+                    runc_id=None,
+                    bundle_rootfs=bundle_rootfs,
+                )
+                env = EnvInstance(
+                    id=env_id,
+                    bundle_path=bundle_path,
+                    root_snapshot_id=snap.id,
+                    branched_from=parent.id,
+                    created_at=_now_iso(),
+                )
+            self.store.insert_env(env)
+            return CreateResult(
+                env=env, snapshot=snap,
+                restore_ms=restore_ms,
+                checkpoint_ms=self._last_dump_ms,
+            )
+
+    async def switch_env(
+        self,
+        from_env_id: str,
+        to_snapshot: str,
+        lazy_pages: bool = False,
+    ) -> SwitchResult:
+        """Atomically dump the live `from_env`'s state as a new leaf snapshot
+        AND restore a new env-instance from `to_snapshot` — running both
+        CRIU subprocess calls in parallel threads. This hides ~50% of the
+        switch overhead because the two operations are CPU/IO-independent.
+
+        After this returns:
+          - The new env-instance is live and ready for tools/call.
+          - The old env-instance has been killed; its final state is the
+            returned `old_leaf_snapshot`.
+        """
+        async with self.lock:
+            # Resolve everything we need under the lock; the heavy work
+            # happens outside.
+            old_live = self.live.get(from_env_id)
+            if old_live is None:
+                raise ControllerError(f"from_env not live: {from_env_id}")
+            parent_snap = self.store.get_snapshot(to_snapshot)
+            if parent_snap is None:
+                raise ControllerError(f"to_snapshot not found: {to_snapshot}")
+            new_env_id = new_id("env")
+            new_bundle_path = parent_snap.bundle_path
+            new_bundle_rootfs = self._bundle_rootfs(new_bundle_path)
+
+            # Prep paths
+            old_parent = self.store.get_snapshot(old_live.leaf_snapshot_id)
+            assert old_parent is not None
+            old_snap_id = new_id("snap")
+            old_image, old_work = self._node_dir(old_snap_id)
+            old_prev = old_parent.image_dir
+            old_bundle_path = old_parent.bundle_path
+
+            new_pidfile = f"/tmp/{new_env_id}-restore.pid"
+            _img, work = self._node_dir(parent_snap.id)
+            new_restore_work = f"{work}-restore-{new_env_id}"
+
+            # If old_env was created via the deferred-post-restore-dump
+            # path of a previous /v1/switch, this dump is its FIRST dump
+            # since restore — pass --trust-parent to skip the pid-reuse
+            # check (otherwise CRIU falls back to a full dump).
+            old_trust_parent, old_live.needs_trust_parent_next = (
+                old_live.needs_trust_parent_next, False
+            )
+
+            # Run both CRIU subprocess calls in parallel threads. CRIU
+            # itself is a separate process; Python threads here just serve
+            # as the await-point. asyncio.gather waits for both.
+            t_par_start = time.monotonic()
+            dump_task = asyncio.create_task(asyncio.to_thread(
+                self.mech.criu_dump,
+                host_pid=old_live.host_pid,
+                image_dir=old_image,
+                work_dir=old_work,
+                prev_image_dir=old_prev,
+                trust_parent=old_trust_parent,
+            ))
+            restore_task = asyncio.create_task(asyncio.to_thread(
+                self.mech.criu_restore,
+                image_dir=parent_snap.image_dir,
+                work_dir=new_restore_work,
+                bundle_rootfs=new_bundle_rootfs,
+                pidfile=new_pidfile,
+                lazy_pages=lazy_pages,
+            ))
+            dump_res, restore_res = await asyncio.gather(dump_task, restore_task)
+            parallel_wall = (time.monotonic() - t_par_start) * 1000
+
+            # Reset softdirty so the *next* dump (whenever it happens) can
+            # be a real incremental against parent_snap. With this cleared,
+            # only pages actually touched between now and the next dump
+            # show as softdirty.
+            self.mech.clear_softdirty(restore_res.host_pid)
+
+            # Persist the old env's new leaf snapshot (from dump_res).
+            old_snap = Snapshot(
+                id=old_snap_id, parent_id=old_parent.id,
+                env_id=from_env_id, image_dir=str(dump_res.image_dir),
+                bundle_path=old_bundle_path, kind="turn",
+                dump_bytes=dump_res.pages_bytes,
+                created_at=_now_iso(),
+            )
+            self.store.insert_snapshot(old_snap)
+
+            # Tear down the old env-instance.
+            if old_live.runc_id:
+                self.mech.runc_delete(old_live.runc_id)
+            else:
+                self.mech.kill_pid(old_live.host_pid)
+            self.store.delete_env(from_env_id)
+            self.live.pop(from_env_id, None)
+
+            # Register the new env. We DON'T take a post-restore dump
+            # here — that's the M14b optimization. The new env's leaf is
+            # the parent snap (from_snapshot); the next dump on this env
+            # passes --trust-parent (one-shot via needs_trust_parent_next).
+            self.live[new_env_id] = LiveEnv(
+                env_id=new_env_id,
+                host_pid=restore_res.host_pid,
+                leaf_snapshot_id=parent_snap.id,
+                runc_id=None,
+                bundle_rootfs=new_bundle_rootfs,
+                needs_trust_parent_next=True,
+            )
+            new_env = EnvInstance(
+                id=new_env_id, bundle_path=new_bundle_path,
+                root_snapshot_id=parent_snap.id, branched_from=parent_snap.id,
+                created_at=_now_iso(),
+            )
+            self.store.insert_env(new_env)
+
+            return SwitchResult(
+                new_env=new_env, new_root_snapshot=parent_snap,
+                old_leaf_snapshot=old_snap,
+                dump_ms=dump_res.duration_ms,
+                restore_ms=restore_res.duration_ms,
+                post_restore_dump_ms=0.0,
+                parallel_wall_ms=parallel_wall,
+            )
+
+    async def destroy_env(self, env_id: str) -> None:
+        async with self.lock:
+            live = self.live.pop(env_id, None)
+            if live is None:
+                return
+            if live.runc_id:
+                self.mech.runc_delete(live.runc_id)
+            else:
+                self.mech.kill_pid(live.host_pid)
+            self.store.delete_env(env_id)
+
+    def get_env(self, env_id: str) -> EnvInstance | None:
+        return self.store.get_env(env_id)
+
+    def health(self, env_id: str) -> dict:
+        live = self.live.get(env_id)
+        if live is None:
+            return {"ok": False, "host_pid_alive": False}
+        alive = self.mech.pid_alive(live.host_pid)
+        return {"ok": alive, "host_pid_alive": alive, "host_pid": live.host_pid,
+                "leaf_snapshot_id": live.leaf_snapshot_id}
+
+    # ---------------- turn execution ----------------
+
+    async def exec_shell(self, env_id: str, command: str, timeout: float = 30.0,
+                         auto_snapshot: bool = True) -> TurnResult:
+        """Execute a shell command in the env-instance. With auto_snapshot=False,
+        skip the post-call CRIU dump — leader mode for sequential turns on
+        the same sample."""
+        async with self.lock:
+            live = self.live.get(env_id)
+            if live is None:
+                raise ControllerError(f"env-instance not live: {env_id}")
+            if live.runc_id:
+                e = self.mech.runc_exec(live.runc_id, command, timeout=timeout)
+            else:
+                e = self.mech.nsenter_exec(live.host_pid, command, timeout=timeout)
+            if not auto_snapshot:
+                return TurnResult(
+                    snapshot_id=live.leaf_snapshot_id,
+                    stdout=e.stdout, stderr=e.stderr,
+                    exit_code=e.exit_code,
+                    dump_bytes=0,
+                    exec_ms=e.duration_ms,
+                    checkpoint_ms=0.0,
+                )
+            parent = self.store.get_snapshot(live.leaf_snapshot_id)
+            assert parent is not None, "leaf snapshot must exist"
+            trust_parent, live.needs_trust_parent_next = (
+                live.needs_trust_parent_next, False
+            )
+            snap = await self._dump(
+                env_id, live.host_pid, parent_snap=parent, kind="turn",
+                bundle_path=parent.bundle_path,
+                trust_parent=trust_parent,
+            )
+            live.leaf_snapshot_id = snap.id
+            return TurnResult(
+                snapshot_id=snap.id,
+                stdout=e.stdout,
+                stderr=e.stderr,
+                exit_code=e.exit_code,
+                dump_bytes=snap.dump_bytes,
+                exec_ms=e.duration_ms,
+                checkpoint_ms=self._last_dump_ms,
+            )
+
+    async def exec_python(self, env_id: str, code: str,
+                          timeout: float = 30.0,
+                          auto_snapshot: bool = True) -> PyTurnResult:
+        """Send a Python code chunk to the container's long-running sentinel
+        REPL. With auto_snapshot=True (default) the new state is dumped
+        afterward and the env's leaf advances. With auto_snapshot=False the
+        agent stays "live" on the same env without paying the per-turn
+        CRIU dump — useful for sequential turns on the same sample, where
+        snapshots are only needed at switch/branch points."""
+        async with self.lock:
+            live = self.live.get(env_id)
+            if live is None:
+                raise ControllerError(f"env-instance not live: {env_id}")
+            r = self.mech.repl_call(live.host_pid, code, timeout=timeout)
+            if not auto_snapshot:
+                return PyTurnResult(
+                    snapshot_id=live.leaf_snapshot_id,
+                    stdout=r.stdout, stderr=r.stderr,
+                    error=r.error, vars=r.vars,
+                    dump_bytes=0,
+                    exec_ms=r.duration_ms,
+                    checkpoint_ms=0.0,
+                )
+            parent = self.store.get_snapshot(live.leaf_snapshot_id)
+            assert parent is not None
+            trust_parent, live.needs_trust_parent_next = (
+                live.needs_trust_parent_next, False
+            )
+            snap = await self._dump(
+                env_id, live.host_pid, parent_snap=parent, kind="turn",
+                bundle_path=parent.bundle_path,
+                trust_parent=trust_parent,
+            )
+            live.leaf_snapshot_id = snap.id
+            return PyTurnResult(
+                snapshot_id=snap.id,
+                stdout=r.stdout, stderr=r.stderr,
+                error=r.error, vars=r.vars,
+                dump_bytes=snap.dump_bytes,
+                exec_ms=r.duration_ms,
+                checkpoint_ms=self._last_dump_ms,
+            )
+
+    async def list_user_tools(self, env_id: str) -> list[dict]:
+        """Ask the env's sentinel for its registered tools. Read-only — no
+        snapshot side-effect."""
+        live = self.live.get(env_id)
+        if live is None:
+            raise ControllerError(f"env-instance not live: {env_id}")
+        return self.mech.list_tools(live.host_pid)
+
+    async def call_user_tool(self, env_id: str, name: str, args: dict,
+                             timeout: float = 30.0,
+                             auto_snapshot: bool = True) -> "PyTurnResult":
+        """Dispatch a user-registered tool inside the env's sentinel. With
+        auto_snapshot=False, skip the CRIU dump — leader mode."""
+        async with self.lock:
+            live = self.live.get(env_id)
+            if live is None:
+                raise ControllerError(f"env-instance not live: {env_id}")
+            r = self.mech.call_tool(live.host_pid, name, args, timeout=timeout)
+            if not auto_snapshot:
+                return PyTurnResult(
+                    snapshot_id=live.leaf_snapshot_id,
+                    stdout=r.stdout, stderr=r.stderr,
+                    error=r.error,
+                    vars={}, tool_result=r.result,
+                    dump_bytes=0,
+                    exec_ms=r.duration_ms,
+                    checkpoint_ms=0.0,
+                )
+            parent = self.store.get_snapshot(live.leaf_snapshot_id)
+            assert parent is not None
+            trust_parent, live.needs_trust_parent_next = (
+                live.needs_trust_parent_next, False
+            )
+            snap = await self._dump(
+                env_id, live.host_pid, parent_snap=parent, kind="turn",
+                bundle_path=parent.bundle_path,
+                trust_parent=trust_parent,
+            )
+            live.leaf_snapshot_id = snap.id
+            return PyTurnResult(
+                snapshot_id=snap.id,
+                stdout=r.stdout, stderr=r.stderr,
+                error=r.error,
+                vars={},
+                tool_result=r.result,
+                dump_bytes=snap.dump_bytes,
+                exec_ms=r.duration_ms,
+                checkpoint_ms=self._last_dump_ms,
+            )
+
+    async def snapshot(self, env_id: str) -> Snapshot:
+        """Take a snapshot without exec'ing anything. Used as a branch point."""
+        async with self.lock:
+            live = self.live.get(env_id)
+            if live is None:
+                raise ControllerError(f"env-instance not live: {env_id}")
+            parent = self.store.get_snapshot(live.leaf_snapshot_id)
+            trust_parent, live.needs_trust_parent_next = (
+                live.needs_trust_parent_next, False
+            )
+            snap = await self._dump(
+                env_id, live.host_pid, parent_snap=parent, kind="turn",
+                bundle_path=parent.bundle_path,
+                trust_parent=trust_parent,
+            )
+            live.leaf_snapshot_id = snap.id
+            return snap
+
+    # ---------------- internal: dump + persist ----------------
+
+    _last_dump_ms: float = 0.0
+
+    async def _dump(
+        self,
+        env_id: str,
+        host_pid: int,
+        parent_snap: Snapshot | None,
+        kind: str,
+        bundle_path: str,
+        trust_parent: bool = False,
+    ) -> Snapshot:
+        snap_id = new_id("snap")
+        image_dir, work_dir = self._node_dir(snap_id)
+        prev_image = parent_snap.image_dir if parent_snap else None
+        r: DumpResult = self.mech.criu_dump(
+            host_pid=host_pid,
+            image_dir=image_dir,
+            work_dir=work_dir,
+            prev_image_dir=prev_image,
+            trust_parent=trust_parent,
+        )
+        self._last_dump_ms = r.duration_ms
+        snap = Snapshot(
+            id=snap_id,
+            parent_id=parent_snap.id if parent_snap else None,
+            env_id=env_id,
+            image_dir=str(r.image_dir),
+            bundle_path=bundle_path,
+            kind=kind,
+            dump_bytes=r.pages_bytes,
+            created_at=_now_iso(),
+        )
+        self.store.insert_snapshot(snap)
+        return snap
+
+    # ---------------- tree inspection / GC ----------------
+
+    def get_snapshot(self, snap_id: str) -> Snapshot | None:
+        return self.store.get_snapshot(snap_id)
+
+    def children_of(self, snap_id: str) -> list[Snapshot]:
+        return self.store.children_of(snap_id)
+
+    def tree(self) -> dict:
+        return {
+            "env_instances": [e.__dict__ for e in self.store.all_envs()],
+            "snapshots": [s.__dict__ for s in self.store.all_snapshots()],
+            "live": [
+                {"env_id": l.env_id, "host_pid": l.host_pid,
+                 "leaf_snapshot_id": l.leaf_snapshot_id,
+                 "runc_id": l.runc_id}
+                for l in self.live.values()
+            ],
+        }
+
+    async def delete_snapshot(self, snap_id: str) -> None:
+        async with self.lock:
+            snap = self.store.get_snapshot(snap_id)
+            if snap is None:
+                return
+            if self.store.children_of(snap_id):
+                raise ControllerError(f"snapshot {snap_id} has children")
+            for live in self.live.values():
+                if live.leaf_snapshot_id == snap_id:
+                    raise ControllerError(
+                        f"snapshot {snap_id} is the leaf of live env {live.env_id}"
+                    )
+            self.store.delete_snapshot(snap_id)
+            # Best-effort cleanup of on-disk dump dir.
+            try:
+                base = os.path.dirname(snap.image_dir)
+                import shutil
+                self.mech_rmtree(base)
+            except Exception:
+                pass
+
+    def mech_rmtree(self, path: str) -> None:
+        # The dump dirs are root-owned (criu writes them as root).
+        import subprocess
+        subprocess.run(["sudo", "-n", "rm", "-rf", path], check=False)

@@ -1,0 +1,364 @@
+"""HTTP surfaces over Controller.
+
+Three surfaces, one app:
+  - AEnv control plane:  POST/GET/DELETE /env-instance, /env-instance/:id/health
+  - AEnv MCP per inst.:  POST /env-instance/:id/mcp (JSON-RPC 2.0)
+  - TreeEnv extensions:  POST /env-instance/:id/snapshot, GET /snapshot/:id,
+                         DELETE /snapshot/:id, GET /tree
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from .controller import Controller, ControllerError
+
+log = logging.getLogger("treeenv.api")
+
+
+# ---------------- request / response shapes ----------------
+
+class CreateEnvBody(BaseModel):
+    bundle_path: str | None = None
+    from_snapshot: str | None = Field(default=None, alias="from_snapshot")
+    lazy_pages: bool = False
+
+
+class CreateEnvResponse(BaseModel):
+    env_id: str
+    root_snapshot_id: str
+    restore_ms: float | None = None      # populated when branching
+    checkpoint_ms: float | None = None   # the initial dump after create/restore
+
+
+class SwitchBody(BaseModel):
+    """Atomically dump from_env_id's state and restore from to_snapshot.
+    The two CRIU subprocess calls run in parallel threads."""
+    from_env_id: str
+    to_snapshot: str
+    lazy_pages: bool = False
+
+
+class SwitchResponse(BaseModel):
+    new_env_id: str
+    new_root_snapshot_id: str
+    old_leaf_snapshot_id: str
+    dump_ms: float
+    restore_ms: float
+    post_restore_dump_ms: float
+    parallel_wall_ms: float
+
+
+class EnvInstanceView(BaseModel):
+    env_id: str
+    bundle_path: str
+    root_snapshot_id: str
+    branched_from: str | None
+    leaf_snapshot_id: str | None
+    host_pid: int | None
+    created_at: str
+
+
+class SnapshotView(BaseModel):
+    id: str
+    parent_id: str | None
+    env_id: str
+    kind: str
+    dump_bytes: int
+    created_at: str
+    children: list[str] = []
+
+
+class ExecShellArgs(BaseModel):
+    command: str
+    timeout: float = 30.0
+    auto_snapshot: bool = True
+
+
+class ExecPythonArgs(BaseModel):
+    code: str
+    timeout: float = 30.0
+    auto_snapshot: bool = True
+
+
+class JsonRpcRequest(BaseModel):
+    jsonrpc: Literal["2.0"]
+    id: int | str | None = None
+    method: str
+    params: dict[str, Any] | None = None
+
+
+def _rpc_ok(req_id: int | str | None, result: Any) -> dict:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _rpc_err(req_id: int | str | None, code: int, message: str, data: Any = None) -> dict:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+# ---------------- app factory ----------------
+
+def make_app(controller: Controller) -> FastAPI:
+    app = FastAPI(title="TreeEnv Controller", version="0.0.1")
+
+    # ============ AEnv control plane ============
+
+    @app.post("/env-instance", response_model=CreateEnvResponse)
+    async def create_env(body: CreateEnvBody) -> CreateEnvResponse:
+        if body.from_snapshot is None and not body.bundle_path:
+            raise HTTPException(400, "either bundle_path or from_snapshot is required")
+        try:
+            result = await controller.create_env(
+                bundle_path=body.bundle_path or "",
+                from_snapshot=body.from_snapshot,
+                lazy_pages=body.lazy_pages,
+            )
+        except ControllerError as e:
+            raise HTTPException(400, str(e))
+        return CreateEnvResponse(
+            env_id=result.env.id,
+            root_snapshot_id=result.snapshot.id,
+            restore_ms=result.restore_ms,
+            checkpoint_ms=result.checkpoint_ms,
+        )
+
+    @app.get("/env-instance/{env_id}", response_model=EnvInstanceView)
+    def get_env(env_id: str) -> EnvInstanceView:
+        env = controller.get_env(env_id)
+        if env is None:
+            raise HTTPException(404, "env-instance not found")
+        live = controller.live.get(env_id)
+        return EnvInstanceView(
+            env_id=env.id,
+            bundle_path=env.bundle_path,
+            root_snapshot_id=env.root_snapshot_id,
+            branched_from=env.branched_from,
+            leaf_snapshot_id=live.leaf_snapshot_id if live else None,
+            host_pid=live.host_pid if live else None,
+            created_at=env.created_at,
+        )
+
+    @app.get("/env-instance/{env_id}/health")
+    def health(env_id: str) -> dict:
+        return controller.health(env_id)
+
+    @app.delete("/env-instance/{env_id}", status_code=204)
+    async def destroy_env(env_id: str) -> None:
+        await controller.destroy_env(env_id)
+
+    @app.post("/v1/switch", response_model=SwitchResponse)
+    async def switch(body: SwitchBody) -> SwitchResponse:
+        try:
+            r = await controller.switch_env(
+                from_env_id=body.from_env_id,
+                to_snapshot=body.to_snapshot,
+                lazy_pages=body.lazy_pages,
+            )
+        except ControllerError as e:
+            raise HTTPException(400, str(e))
+        return SwitchResponse(
+            new_env_id=r.new_env.id,
+            new_root_snapshot_id=r.new_root_snapshot.id,
+            old_leaf_snapshot_id=r.old_leaf_snapshot.id,
+            dump_ms=r.dump_ms,
+            restore_ms=r.restore_ms,
+            post_restore_dump_ms=r.post_restore_dump_ms,
+            parallel_wall_ms=r.parallel_wall_ms,
+        )
+
+    # ============ TreeEnv extensions ============
+
+    @app.post("/env-instance/{env_id}/snapshot")
+    async def snapshot(env_id: str) -> dict:
+        try:
+            snap = await controller.snapshot(env_id)
+        except ControllerError as e:
+            raise HTTPException(400, str(e))
+        return {"snapshot_id": snap.id, "dump_bytes": snap.dump_bytes,
+                "checkpoint_ms": controller._last_dump_ms}
+
+    @app.get("/snapshot/{snap_id}", response_model=SnapshotView)
+    def get_snapshot(snap_id: str) -> SnapshotView:
+        snap = controller.get_snapshot(snap_id)
+        if snap is None:
+            raise HTTPException(404, "snapshot not found")
+        return SnapshotView(
+            id=snap.id, parent_id=snap.parent_id, env_id=snap.env_id,
+            kind=snap.kind, dump_bytes=snap.dump_bytes, created_at=snap.created_at,
+            children=[c.id for c in controller.children_of(snap.id)],
+        )
+
+    @app.delete("/snapshot/{snap_id}", status_code=204)
+    async def delete_snapshot(snap_id: str) -> None:
+        try:
+            await controller.delete_snapshot(snap_id)
+        except ControllerError as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/tree")
+    def tree() -> dict:
+        return controller.tree()
+
+    # ============ AEnv MCP (JSON-RPC 2.0 over HTTP) ============
+
+    TOOLS = {
+        "exec_shell": {
+            "description": "Execute a shell command inside the env-instance "
+                           "as a fresh child of the sentinel (Mode 1 style). "
+                           "Returns stdout/stderr/exit_code. State is "
+                           "snapshotted automatically after the command runs.",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "number", "default": 30},
+                },
+                "required": ["command"],
+            },
+        },
+        "exec_python": {
+            "description": "Send a Python code fragment to the env-instance's "
+                           "long-running Python interpreter sentinel (Mode 2). "
+                           "The code runs in a persistent global namespace; "
+                           "variables created in one call are visible in the "
+                           "next. The interpreter itself is checkpointed by "
+                           "CRIU, so its state survives restore/branch.",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "timeout": {"type": "number", "default": 30},
+                },
+                "required": ["code"],
+            },
+        },
+    }
+
+    @app.post("/env-instance/{env_id}/mcp")
+    async def mcp(env_id: str, req: JsonRpcRequest) -> JSONResponse:
+        rid = req.id
+        params = req.params or {}
+
+        if req.method == "tools/list":
+            # Built-in tools + whatever the env's sentinel has registered.
+            tools = [{"name": k, "description": v["description"]}
+                     for k, v in TOOLS.items()]
+            try:
+                user_tools = await controller.list_user_tools(env_id)
+                tools.extend({"name": t["name"],
+                              "description": t.get("description", "")}
+                             for t in user_tools)
+            except ControllerError:
+                pass  # env may be gone — just return built-ins
+            return JSONResponse(_rpc_ok(rid, {"tools": tools}))
+
+        if req.method == "tools/schema":
+            schemas = {k: v["schema"] for k, v in TOOLS.items()}
+            try:
+                user_tools = await controller.list_user_tools(env_id)
+                for t in user_tools:
+                    schemas[t["name"]] = t.get("inputSchema", {})
+            except ControllerError:
+                pass
+            return JSONResponse(_rpc_ok(rid, schemas))
+
+        if req.method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if name == "exec_shell":
+                try:
+                    parsed = ExecShellArgs(**args)
+                except Exception as e:
+                    return JSONResponse(_rpc_err(rid, -32602, f"invalid params: {e}"))
+                try:
+                    turn = await controller.exec_shell(
+                        env_id, parsed.command, parsed.timeout,
+                        auto_snapshot=parsed.auto_snapshot,
+                    )
+                except ControllerError as e:
+                    return JSONResponse(_rpc_err(rid, -32000, str(e)))
+                return JSONResponse(_rpc_ok(rid, {
+                    "stdout": turn.stdout,
+                    "stderr": turn.stderr,
+                    "exit_code": turn.exit_code,
+                    "snapshot_id": turn.snapshot_id,
+                    "timings": {
+                        "exec_ms": turn.exec_ms,
+                        "checkpoint_ms": turn.checkpoint_ms,
+                    },
+                    "dump_bytes": turn.dump_bytes,
+                }))
+            if name == "exec_python":
+                try:
+                    parsed = ExecPythonArgs(**args)
+                except Exception as e:
+                    return JSONResponse(_rpc_err(rid, -32602, f"invalid params: {e}"))
+                try:
+                    turn = await controller.exec_python(
+                        env_id, parsed.code, parsed.timeout,
+                        auto_snapshot=parsed.auto_snapshot,
+                    )
+                except ControllerError as e:
+                    return JSONResponse(_rpc_err(rid, -32000, str(e)))
+                return JSONResponse(_rpc_ok(rid, {
+                    "stdout": turn.stdout,
+                    "stderr": turn.stderr,
+                    "error": turn.error,
+                    "vars": turn.vars,
+                    "snapshot_id": turn.snapshot_id,
+                    "timings": {
+                        "exec_ms": turn.exec_ms,
+                        "checkpoint_ms": turn.checkpoint_ms,
+                    },
+                    "dump_bytes": turn.dump_bytes,
+                }))
+            # Fall through to user-registered tool dispatch. Pull control
+            # kwargs out of args before forwarding.
+            auto_snap = args.pop("auto_snapshot", True)
+            timeout = args.pop("timeout", 30.0) if "timeout" in args else 30.0
+            try:
+                turn = await controller.call_user_tool(
+                    env_id, name, args, timeout=timeout,
+                    auto_snapshot=auto_snap,
+                )
+            except ControllerError as e:
+                return JSONResponse(_rpc_err(rid, -32601, str(e)))
+            return JSONResponse(_rpc_ok(rid, {
+                "result": turn.tool_result,
+                "stdout": turn.stdout,
+                "stderr": turn.stderr,
+                "error": turn.error,
+                "snapshot_id": turn.snapshot_id,
+                "timings": {
+                    "exec_ms": turn.exec_ms,
+                    "checkpoint_ms": turn.checkpoint_ms,
+                },
+                "dump_bytes": turn.dump_bytes,
+            }))
+
+        return JSONResponse(_rpc_err(rid, -32601, f"unknown method: {req.method}"))
+
+    return app
+
+
+# ---------------- uvicorn entry ----------------
+
+def main() -> None:
+    import uvicorn
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    controller = Controller()
+    app = make_app(controller)
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
