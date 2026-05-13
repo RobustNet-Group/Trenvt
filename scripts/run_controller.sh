@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Launch the TreeEnv controller as root.
 #
-# Why root: when the controller runs as uid 0 inside the dev container,
-# Mechanism's _sudo() becomes a no-op (one fork instead of two per CRIU
-# op), and repl_call connects directly to /proc/<host_pid>/root/tmp/repl.sock
-# instead of shelling out to a sudo'd helper. Combined this kills ~700 ms
-# of per-turn overhead — see doc/smoke_progress.md M12.
+# Why root: as uid 0 the controller can call criu/runc directly, signal
+# restored host PIDs via os.kill, write to /proc/<pid>/clear_refs, and
+# connect straight to /proc/<host_pid>/root/tmp/{repl,attach}.sock from
+# its own address space — no sudo, no helper scripts. See
+# doc/smoke_progress.md M12 for the measurement.
 
 set -euo pipefail
 WORKSPACE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
