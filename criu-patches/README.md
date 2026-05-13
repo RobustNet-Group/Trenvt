@@ -17,12 +17,16 @@ same logical task — we just restored from them. Passing `--trust-parent` skips
 the check, and the dump becomes a true incremental (~8 KB instead of ~5 MB on
 our `sleep-infinity` smoke).
 
-## Files touched (3, ~10 lines)
+## Files touched (5, ~14 lines)
 
 - `criu/include/cr_options.h` — `int trust_parent;` next to `track_mem;`.
 - `criu/config.c` — `BOOL_OPT("trust-parent", &opts.trust_parent)`.
 - `criu/mem.c` — `if (opts.trust_parent) return 0;` at the top of
   `detect_pid_reuse()`.
+- `images/rpc.proto` — `optional bool trust_parent = 86;` next to
+  `track_mem` (so the option is also reachable via `criu service` RPC).
+- `criu/cr-service.c` — copy `req->trust_parent` into `opts.trust_parent`
+  in the RPC handler.
 
 ## Apply + rebuild
 
