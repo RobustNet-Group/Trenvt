@@ -829,8 +829,11 @@ directly return me the pty addr."
    them there (so bash gets job control). The cure was to keep the
    pty out of the snapshot tree entirely between attach sessions:
    no pty open at dump time → no ctty conflict → snapshots stay
-   incremental. Verified end-to-end (attach → `echo $((1+2))` →
-   `PTY_WORKS=3` echoed; detach → `treeenv snap` succeeds).
+   incremental. Verified end-to-end by
+   `controller/tests/test_attach_portal.py`: fresh env → attach +
+   exec → set state via REPL → snapshot (12 KB, 59 ms — true
+   incremental) → `/v1/restore` returns env_id+attach_path → state
+   preserved → attach on restored env still works.
 
 4. **Host-side stable attach path.** The controller publishes a
    per-env symlink at `/var/lib/treeenv/sockets/<env_id>.sock` →
