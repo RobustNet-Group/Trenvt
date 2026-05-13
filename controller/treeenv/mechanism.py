@@ -411,6 +411,16 @@ class Mechanism:
 
     # ---------------- process management ----------------
 
+    def kill_pid_fast(self, host_pid: int) -> None:
+        """Kill a host PID via os.kill — only valid when the controller
+        process has permission to signal the target (true when running
+        as root). Avoids forking sudo+kill (~10 ms per call)."""
+        import os, signal
+        try:
+            os.kill(host_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def clear_softdirty(self, host_pid: int) -> None:
         """Reset /proc/<pid>/clear_refs softdirty tracking for a restored task.
 
@@ -425,7 +435,12 @@ class Mechanism:
              check=False)
 
     def kill_pid(self, host_pid: int) -> None:
-        _run(_sudo("kill", "-9", str(host_pid)), check=False)
+        # When running as root, use os.kill directly — saves ~10 ms of
+        # subprocess fork+exec per call.
+        if _IS_ROOT:
+            self.kill_pid_fast(host_pid)
+        else:
+            _run(_sudo("kill", "-9", str(host_pid)), check=False)
 
     def pid_alive(self, host_pid: int) -> bool:
         r = subprocess.run(

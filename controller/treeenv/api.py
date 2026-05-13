@@ -52,6 +52,7 @@ class SwitchResponse(BaseModel):
     restore_ms: float
     post_restore_dump_ms: float
     parallel_wall_ms: float
+    phases: dict[str, float] = {}     # diagnostic per-phase breakdown
 
 
 class EnvInstanceView(BaseModel):
@@ -172,6 +173,7 @@ def make_app(controller: Controller) -> FastAPI:
             restore_ms=r.restore_ms,
             post_restore_dump_ms=r.post_restore_dump_ms,
             parallel_wall_ms=r.parallel_wall_ms,
+            phases=controller._switch_phase_ms,
         )
 
     # ============ TreeEnv extensions ============

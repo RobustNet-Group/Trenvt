@@ -633,11 +633,75 @@ Aggregate: cold-start would need to allocate K live containers
 (`K × ~150 MB` peak RSS) to do the same random walk; TreeEnv keeps 1
 live at a time (~10–30 MB peak depending on the task).
 
+## Milestone 15 — profile-driven plumbing cleanup ✓
+
+Profiling `/v1/switch` revealed that the ~46 ms of "plumbing" wasn't
+FastAPI/HTTP — it was SQLite + sudo subprocess overhead:
+
+```
+  parallel CRIU(dump||restore)      58 ms
+  SQLite insert snap                16 ms     ← surprise
+  sudo+fork kill old + DB delete    16 ms     ← surprise
+  SQLite insert env                 15 ms     ← surprise
+  ─────
+  total                            107 ms
+```
+
+Three fixes, no new daemons (per CLAUDE.md's lightweight criterion):
+
+1. **`os.kill(host_pid, SIGKILL)` instead of `subprocess.run(["sudo","kill","-9",...])`**
+   when running as root. Saves ~16 ms per cycle (one fork+exec).
+2. **SQLite WAL + `synchronous=NORMAL`**. Default `synchronous=FULL`
+   forces fsync on every commit (~15 ms). WAL+NORMAL drops that to ~1 ms.
+3. **Long-lived SQLite connection** owned by `Store` instead of `with
+   sqlite3.connect(...) as c` per call. Opening a SQLite connection
+   costs ~10–15 ms; we were paying it on every snapshot insert / env
+   delete / env insert. The controller is single-threaded behind its
+   asyncio lock so a shared connection is safe (`check_same_thread=False`
+   lets asyncio.to_thread workers use it too).
+4. **Batch the three DB writes in `switch_env` into one transaction** —
+   one commit instead of three.
+
+After these:
+
+```
+  parallel CRIU(dump||restore)     58 ms
+  SQLite batched (3 ops)            0.1 ms   ← from 16 ms × 3
+  kill old (os.kill)                0.0 ms   ← from 16 ms
+  clear_softdirty + bookkeeping     0.8 ms
+  HTTP+FastAPI overhead             1.1 ms
+  ─────
+  total                            61 ms     ← from 107 ms (1.75× faster)
+```
+
+CRIU work (parallel dump+restore) is now ~97% of `/v1/switch` wall.
+Everything else is sub-millisecond. The only remaining headroom in
+pure CRIU cost is `criu service` (long-lived daemon, ~30 ms of
+fork+init eliminated per CRIU op) — deferred per CLAUDE.md
+"lightweight" preference.
+
+### Headline benchmark with all M11–M15 stacked (K=16, T=4)
+
+```
+                cold_start    treeenv   speedup  disk cold  disk te  disk ratio
+  shell           28.11 s      5.49 s    5.12×      220 MB    56 MB    3.92×
+  python          28.42 s      7.69 s    3.70×      522 MB    85 MB    6.15×
+```
+
+32/32 leaf snapshots verified on both tasks. Switch latency dropped
+to 63 ms (shell) / 98 ms (python), down from 191 / 219 ms at M14.
+Per-turn (continued same-sample) is 2–3 ms — basically just the
+sentinel REPL round-trip.
+
+Cumulative speedup over the M10 baseline (1.47× shell, 1.10× python):
+**3.5× on shell, 3.4× on python** for time, with **3.9× / 6.2×** less
+disk.
+
 ## Outstanding work
 
-1. **`criu service` RPC daemon** — would replace `criu`'s ~30 ms fork+init
-   per invocation with a long-lived RPC. With M14b in place, this is the
-   next-biggest win in CRIU-side cost (~60 ms per cycle could drop to ~20).
+1. **`criu service` RPC daemon** — would replace CRIU's ~30 ms
+   per-invocation fork+init with a long-lived RPC. With M15 in place,
+   this is the only remaining non-CRIU cost in the per-cycle wall.
 2. **SkyRL `BaseTextEnv` adapter**.
 3. **Btrfs subvolume per snapshot** — filesystem-side state isolation
    (currently all envs share the bundle rootfs).

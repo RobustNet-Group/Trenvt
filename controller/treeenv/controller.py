@@ -203,6 +203,9 @@ class Controller:
                 checkpoint_ms=self._last_dump_ms,
             )
 
+    # ---------------- profiling instrumentation (cheap) ----------------
+    _switch_phase_ms: dict[str, float] = field(default_factory=dict)
+
     async def switch_env(
         self,
         from_env_id: str,
@@ -219,7 +222,11 @@ class Controller:
           - The old env-instance has been killed; its final state is the
             returned `old_leaf_snapshot`.
         """
+        phases: dict[str, float] = {}
+        t_enter = time.monotonic()
         async with self.lock:
+            phases["lock_acquire_ms"] = (time.monotonic() - t_enter) * 1000
+            t_prep = time.monotonic()
             # Resolve everything we need under the lock; the heavy work
             # happens outside.
             old_live = self.live.get(from_env_id)
@@ -252,6 +259,8 @@ class Controller:
                 old_live.needs_trust_parent_next, False
             )
 
+            phases["prep_ms"] = (time.monotonic() - t_prep) * 1000
+
             # Run both CRIU subprocess calls in parallel threads. CRIU
             # itself is a separate process; Python threads here just serve
             # as the await-point. asyncio.gather waits for both.
@@ -274,14 +283,20 @@ class Controller:
             ))
             dump_res, restore_res = await asyncio.gather(dump_task, restore_task)
             parallel_wall = (time.monotonic() - t_par_start) * 1000
+            phases["parallel_dump_restore_ms"] = parallel_wall
 
+            t_csd = time.monotonic()
             # Reset softdirty so the *next* dump (whenever it happens) can
             # be a real incremental against parent_snap. With this cleared,
             # only pages actually touched between now and the next dump
             # show as softdirty.
             self.mech.clear_softdirty(restore_res.host_pid)
+            phases["clear_softdirty_ms"] = (time.monotonic() - t_csd) * 1000
 
-            # Persist the old env's new leaf snapshot (from dump_res).
+            # All three DB writes (insert old leaf snap, delete old env
+            # row, insert new env row) batched into one fsync. With
+            # WAL+NORMAL that's ~3 ms total instead of ~45 ms over three
+            # synchronous commits.
             old_snap = Snapshot(
                 id=old_snap_id, parent_id=old_parent.id,
                 env_id=from_env_id, image_dir=str(dump_res.image_dir),
@@ -289,20 +304,44 @@ class Controller:
                 dump_bytes=dump_res.pages_bytes,
                 created_at=_now_iso(),
             )
-            self.store.insert_snapshot(old_snap)
+            new_env = EnvInstance(
+                id=new_env_id, bundle_path=new_bundle_path,
+                root_snapshot_id=parent_snap.id, branched_from=parent_snap.id,
+                created_at=_now_iso(),
+            )
 
-            # Tear down the old env-instance.
+            t_db = time.monotonic()
+            with self.store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO snapshots (id, parent_id, env_id, image_dir, "
+                    "bundle_path, kind, dump_bytes, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (old_snap.id, old_snap.parent_id, old_snap.env_id,
+                     old_snap.image_dir, old_snap.bundle_path, old_snap.kind,
+                     old_snap.dump_bytes, old_snap.created_at),
+                )
+                conn.execute("DELETE FROM env_instances WHERE id=?", (from_env_id,))
+                conn.execute(
+                    "INSERT INTO env_instances (id, bundle_path, root_snapshot_id, "
+                    "branched_from, created_at) VALUES (?,?,?,?,?)",
+                    (new_env.id, new_env.bundle_path, new_env.root_snapshot_id,
+                     new_env.branched_from, new_env.created_at),
+                )
+            phases["sqlite_batched_ms"] = (time.monotonic() - t_db) * 1000
+
+            t_kill = time.monotonic()
+            # Tear down the old env-instance (process-level only — DB
+            # row was already deleted in the batched transaction above).
             if old_live.runc_id:
                 self.mech.runc_delete(old_live.runc_id)
             else:
                 self.mech.kill_pid(old_live.host_pid)
-            self.store.delete_env(from_env_id)
             self.live.pop(from_env_id, None)
+            phases["kill_old_ms"] = (time.monotonic() - t_kill) * 1000
 
-            # Register the new env. We DON'T take a post-restore dump
-            # here — that's the M14b optimization. The new env's leaf is
-            # the parent snap (from_snapshot); the next dump on this env
-            # passes --trust-parent (one-shot via needs_trust_parent_next).
+            # Register the new env in-memory. The new env's leaf is the
+            # parent snap; the next dump passes --trust-parent (one-shot
+            # via needs_trust_parent_next).
             self.live[new_env_id] = LiveEnv(
                 env_id=new_env_id,
                 host_pid=restore_res.host_pid,
@@ -311,12 +350,8 @@ class Controller:
                 bundle_rootfs=new_bundle_rootfs,
                 needs_trust_parent_next=True,
             )
-            new_env = EnvInstance(
-                id=new_env_id, bundle_path=new_bundle_path,
-                root_snapshot_id=parent_snap.id, branched_from=parent_snap.id,
-                created_at=_now_iso(),
-            )
-            self.store.insert_env(new_env)
+            phases["total_inside_lock_ms"] = (time.monotonic() - t_enter) * 1000
+            self._switch_phase_ms = phases
 
             return SwitchResult(
                 new_env=new_env, new_root_snapshot=parent_snap,
