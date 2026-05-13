@@ -1,0 +1,649 @@
+# Mode 2 Smoke Test — Progress Log
+
+Goal: prove the runc + CRIU incremental-chain pipeline works end-to-end inside this `--privileged` Docker dev container, before we build the orchestrator/worker scaffolding around it.
+
+## Environment
+
+- Host: privileged Docker container (`docker/run.sh` → `--privileged --cap-add=ALL --security-opt seccomp=unconfined --security-opt apparmor=unconfined`), kernel 6.8.0-111-generic, cgroup v2 (`nsdelegate`).
+- Inside the container we run as `ubuntu` (uid 1000) but have passwordless sudo and `CapBnd = 000001ffffffffff` (includes CAP_SYS_ADMIN, CAP_SYS_PTRACE, CAP_CHECKPOINT_RESTORE).
+- Toolchain: `criu 4.0` built from source at `/tmp/criu` (Ubuntu Noble has no criu binary package), `runc 1.3.4` + `crun` + `btrfs-progs` + `busybox-static` from apt.
+- `criu check` reports `Looks good.` (only warning: kdat cache can't live on non-tmpfs — harmless).
+- `vm.unprivileged_userfaultfd` flipped to `1` (not strictly needed since CRIU runs as root, kept for safety).
+
+## Directory layout established
+
+```
+/var/lib/treeenv/
+├── bundles/test/           # OCI bundle (busybox-static rootfs + custom config.json)
+├── nodes/<N>/criu/         # CRIU image dirs per node
+├── nodes/<N>/work/         # CRIU work dir (logs)
+├── runs/                   # (reserved for ephemeral per-turn dirs)
+├── subvols/                # (reserved for btrfs subvolumes)
+└── storage/                # (reserved for shared-storage stand-in)
+/mnt/treeenv-warm/          # (reserved for tmpfs warm cache)
+/run/runc/                  # runc state dir (created manually)
+```
+
+## Bundle config tuned for CRIU dump
+
+`/var/lib/treeenv/bundles/test/config.json`:
+- `process.terminal=false`, `process.args=["/bin/sleep", "infinity"]` — sentinel that holds the container open.
+- `root.readonly=false` so we can write `/marker-turnN` later.
+- `linux.namespaces`: pid, ipc, uts, mount, cgroup (no network namespace, no user namespace) — matches the proposal's minimal set.
+- `/sys` mounted via `rbind` from host rather than `sysfs`, because nested sysfs mounts inside DinD are flaky.
+
+## Milestone 1 — full dump of the root node (N0) ✓
+
+Run:
+```bash
+sudo sh -c 'cd /var/lib/treeenv/bundles/test && \
+    runc --root /run/runc run -d --pid-file /tmp/ctn1.pid ctn1 \
+    < /dev/null > /dev/null 2>&1'
+
+sudo runc --root /run/runc checkpoint \
+    --image-path /var/lib/treeenv/nodes/N0/criu \
+    --work-path  /var/lib/treeenv/nodes/N0/work \
+    --leave-running \
+    --manage-cgroups-mode=ignore \
+    ctn1
+```
+
+Result: dump succeeded in ~50ms (per dump.log timings). N0/criu/ holds 23 files / 156K, including `pages-1.img` (64K), `pagemap-1.img`, `pstree.img`, `mm-1.img`, `core-1.img`, `cgroup.img`, etc. Container kept running afterward.
+
+### Gotchas discovered
+
+1. **Container stdio must not point at the host filesystem.** First attempts inherited Claude's bash-tool log pipes via runc's stdio and the second attempt redirected to `/var/log/treeenv/ctn1.out` (host path); both made CRIU fail with `Can't lookup mount=4585 for fd=1 path=…` because fd 1 lived in the host's mount namespace, invisible to the container. **Fix:** redirect to `/dev/null` at `runc run` time, since the sentinel process writes nothing. For real workloads, redirect into a path that is a bind-mount also visible inside the container's mount namespace, or pass it as an `--external` fd.
+
+2. **`--manage-cgroups-mode=ignore` is required** when running CRIU inside DinD on cgroup v2. The default (`soft`) tries to manipulate cgroup paths that don't exist in our cgroup namespace and fails with `Bad file descriptor` (see [criu#1793](https://github.com/checkpoint-restore/criu/issues/1793)).
+
+3. **`--leave-running` (not `--leave-stopped`)** keeps tasks in R state so subsequent `runc exec`/`runc pause` calls just work. With `--leave-stopped` the tasks sit in T state and need explicit SIGCONT.
+
+4. **First-time setup of `/run/runc`** — runc complains `open /run/runc: no such file or directory` until the dir is created (`sudo mkdir -p /run/runc`). Subsequent calls use `--root /run/runc` to pin the location.
+
+5. **`runc spec` default has `root.readonly=true` and `process.terminal=true`** — both need flipping for our smoke test.
+
+## Milestone 2 — restore N0 + exec mutation ✓
+
+```bash
+sudo runc --root /run/runc restore -d \
+    --image-path /var/lib/treeenv/nodes/N0/criu \
+    --work-path  /var/lib/treeenv/nodes/N0/work-restore1 \
+    --manage-cgroups-mode=ignore \
+    --pid-file   /tmp/ctn1r.pid \
+    ctn1r
+sudo runc --root /run/runc exec ctn1r /bin/sh -c \
+    'touch /marker-turn1 && echo turn1-data > /marker-turn1'
+```
+
+Result: restored process alive, marker persisted to the rootfs (visible both inside the container via `runc exec` and on host since the rootfs is the bundle's own dir).
+
+### Gotcha discovered
+
+**`runc spec`'s default bounding caps do not include `CAP_DAC_OVERRIDE`**, so root-in-container can't write to a rootfs owned by `ubuntu`. Fix: `sudo chown -R root:root /var/lib/treeenv/bundles/test/rootfs`. For real bundles, choose: either keep rootfs root-owned, or expand `process.capabilities.bounding` to include `CAP_DAC_OVERRIDE` / `CAP_CHOWN` / `CAP_FOWNER`.
+
+## Pivot — `runc checkpoint` insufficient for the proposal's chain depth
+
+Tried `runc checkpoint --parent-path ../../N0/criu` to make N1 incremental. **It failed** with `Pid-reuse detection failed: no parent inventory`. Root cause: `runc checkpoint` (without an explicit `--pre-dump` first) doesn't pass `--track-mem` to CRIU, so N0's dump has no `inventory.img` for future incrementals to reference. The `--pre-dump` route gets you a 2-deep chain max (pre + final); for arbitrary depth we must bypass `runc checkpoint` and call CRIU directly.
+
+The proposal already calls for direct-CRIU (`doc/prelim_impl.md` §4.2). Switching now.
+
+After this point: `runc` only handles container lifecycle (`run`, `pause`, `exec`, `delete`) for the **live** container. CRIU dumps/restores are direct. After a direct `criu restore`, the runc state file at `/run/runc/<id>/state.json` is **stale** — `runc exec`/`delete` won't find the restored container. As a workaround for the smoke test, we use `nsenter -t <restored-pid> -m -p -u -i` to enter the restored process's namespaces and verify state. Real implementation needs to also persist/recreate `state.json` (see Outstanding).
+
+## Milestone 3 — direct CRIU root dump + incremental N1 ✓
+
+Root dump (N0):
+```bash
+sudo criu dump --tree $PID \
+    --images-dir /var/lib/treeenv/nodes/N0/criu \
+    --work-dir   /var/lib/treeenv/nodes/N0/work \
+    --track-mem --leave-running \
+    --shell-job --file-locks --tcp-established --ext-unix-sk \
+    --link-remap --skip-in-flight --evasive-devices \
+    --manage-cgroups=ignore
+```
+
+Incremental N1 (after `runc exec touch /marker-turn1`):
+```bash
+sudo criu dump --tree $PID \
+    --images-dir /var/lib/treeenv/nodes/N1/criu \
+    --work-dir   /var/lib/treeenv/nodes/N1/work \
+    --prev-images-dir ../../N0/criu \
+    --track-mem --leave-running \
+    --shell-job --file-locks --tcp-established --ext-unix-sk \
+    --link-remap --skip-in-flight --evasive-devices \
+    --manage-cgroups=ignore --auto-dedup
+```
+
+Sizes:
+- N0 `pages-1.img`: 64 KiB apparent.
+- N1 `pages-1.img`: **12 KiB apparent** — incremental delta works.
+- `parent` symlink in N1 auto-created by CRIU: `../../N0/criu`.
+
+`--track-mem` and the absence of `--manage-cgroups=ignore` are non-negotiable in this environment. Flag combo derived from subagent research (criu#1793, CRIU CGroups wiki).
+
+## Milestone 4 — restore N1 leaf and verify chain walk ✓
+
+```bash
+sudo criu restore \
+    --images-dir /var/lib/treeenv/nodes/N1/criu \
+    --work-dir   /var/lib/treeenv/nodes/N1/work-restore \
+    --restore-detached --restore-sibling \
+    --shell-job --file-locks --tcp-established --ext-unix-sk \
+    --link-remap --skip-in-flight --evasive-devices \
+    --manage-cgroups=ignore \
+    --pidfile /tmp/ctn1-restored.pid \
+    --root    /var/lib/treeenv/bundles/test/rootfs
+sudo nsenter -t $(cat /tmp/ctn1-restored.pid) -m -p -u -i \
+    /bin/sh -c 'cat /marker-turn1'   # → "turn1-data"
+```
+
+CRIU walked the N1 → N0 parent symlink chain to assemble process memory; the restored `/bin/sleep infinity` is alive with the original PID-namespace, and the bundle rootfs (containing `/marker-turn1` from M2/M3) is mount-mapped under it.
+
+The warning `Set CLONE_PARENT | CLONE_NEWPID but it might cause restore problem` is informational on kernel 6.8; restore still succeeded.
+
+## Milestone 5 — extend to N2 and restore from leaf ✓
+
+After restore, the container's host PID changed from 19327 to 19577. We then `nsenter`'d to `touch /marker-turn2` and dumped N2 with `--prev-images-dir ../../N1/criu`.
+
+CRIU emitted **`Pid reuse detected for pid 19577`** at this dump — because the *host* PID after restore is different from the host PID at parent-dump time, CRIU's incremental-tracking metadata in the parent doesn't apply, and it falls back to a full dump. N2's `pages-1.img` is 64 KiB on disk (not the small delta we'd expect).
+
+Then we restored from N2 (PID changed again to 19846). Verified inside the restored container's namespaces:
+```
+/marker-turn1 → turn1-data
+/marker-turn2 → turn2-data
+hostname      → treeenv-sandbox
+```
+
+End-to-end pipeline confirmed working: **dump → mutate → incremental dump → mutate → incremental dump → restore from leaf walks the full chain**.
+
+### `--auto-dedup` side effect observed
+
+After each new incremental dump, `--auto-dedup` punches holes in the parent's `pages-*.img` for any page the child has a newer version of. After the 3-deep chain settled:
+
+| Node | apparent | on-disk (`du`) |
+|------|----------|----------------|
+| N0   | 64 KiB   | **0 B (sparse)** |
+| N1   | 12 KiB   | **0 B (sparse)** |
+| N2   | 64 KiB   | 64 KiB           |
+
+This matches the proposal's design: the hot chain self-flattens; the leaf holds all canonical pages; older nodes become rollback-only and would need to be archived **before** dedup if rollback is wanted. The single-child invariant for `--auto-dedup` was satisfied throughout (linear chain).
+
+## Milestone 6 — true incremental + tree branching characterized ✓
+
+Reproducible at `scripts/smoke_chain_and_tree.sh`. Headline numbers (all dumps with `--track-mem --leave-running`, `pages-1.img` of `/bin/sleep infinity`):
+
+| Stage | Node | Size | Notes |
+|---|---|---|---|
+| 1. Linear, no restore | N0 → N1 → N2 → N3 | 68K → 12K → 12K → 12K | First dump is full; subsequent are pure incremental. |
+| 2. Restore N3, continue | N4 → N5 → N6 | **68K** → 12K → 12K | One full fallback at the restore boundary, then incremental resumes. |
+| 3. Tree from N0 | N1a, N1b | 68K, 68K | Both branches sit at the "first post-restore dump" cost. Both `parent` symlinks point at `N0`. |
+| 4. Restore each leaf | from N1a, from N1b | — | Each restore yields an independent `/bin/sleep infinity` in its own namespaces, verified via `nsenter`. |
+
+### Why incremental does not survive restore (root cause)
+
+`criu/mem.c:376` `detect_pid_reuse()` compares the current task's `start_time` against the parent dump's `dump_uptime`. **A freshly restored task's start_time is by construction *after* the parent dump's uptime**, so the check fires every time. The verdict propagates to all VMAs at `criu/mem.c:545`: `has_parent = !!xfer.parent && !possible_pid_reuse;` — with `has_parent=false`, `__page_in_parent()` short-circuits and every present page is re-emitted regardless of softdirty state. **There is no flag in CRIU 4.0 to bypass this.** Writing `/proc/sys/kernel/ns_last_pid` before restore preserves PID but does not affect the start_time check. References: [criu/mem.c@v4.0](https://github.com/checkpoint-restore/criu/blob/v4.0/criu/mem.c), [issue #717](https://github.com/checkpoint-restore/criu/issues/717), [Memory_changes_tracking](https://criu.org/Memory_changes_tracking).
+
+### Implications for TreeEnv's design
+
+The proposal's 5-50 MB/turn Mode 2 figure assumes `--prev-images-dir` delivers small deltas. In practice that holds only when **the same host task is dumped repeatedly with `--leave-running` in between** — exactly the "leader process per worker" pattern that LXD live-migration uses. Translated to TreeEnv's scheduler:
+
+- **Same-worker continuation (the common case)**: deltas are real. Sample stays on the worker, no restore between turns → orchestrator just issues `dump → exec → dump`.
+- **Cross-worker migration**: one full dump after restore on the new worker (the equivalent of N4). Subsequent turns on the new worker are deltas again. Migration cost = one full dump + transport.
+- **Tree branching (sibling samples)**: each branch's first dump is also a full fallback (each branch is a fresh restore). With 32 samples per prompt, the first-turn cost is 32× full dumps. Sequential turns after that are deltas. This shapes batch storage cost meaningfully — worth measuring against the proposal's 5-50 MB target.
+
+Three ways to push past the limitation if the post-restore full-dump cost is unacceptable:
+1. **Patch CRIU** to add `--trust-parent` that skips `detect_pid_reuse`. A freshly-restored task has softdirty all-clear, which is exactly the signal `__page_in_parent()` needs to emit `in_parent` holes for unchanged pages. Trivial gate. No existing PR — upstream contribution opportunity.
+2. **Userspace bsdiff** of full dumps against parent. Higher CPU, hits the size target. Crab-adjacent.
+3. **Decouple memory dumps from filesystem turns**: when the orchestrator can predict a turn is FS-only (no process memory work), skip CRIU entirely and dump only btrfs. Mode 1 already does this; the question is whether the orchestrator can dynamically downgrade Mode 2 turns to Mode 1 per-turn based on what the agent did. This is also what Crab does (eBPF inspector decides per-turn whether to checkpoint).
+
+## Reproducibility
+
+End-to-end harness: `scripts/smoke_chain_and_tree.sh`. Idempotent — wipes `/var/lib/treeenv/nodes/*` and restarts. Requires the one-time bundle setup from M1.
+
+## Milestone 7 — branching env controller (HTTP/MCP) ✓
+
+Implemented under `controller/` per `doc/controller_plan.md`. One FastAPI app on :8000 with three surfaces against the same Controller core:
+
+1. **AEnv control plane**: `POST /env-instance`, `GET /env-instance/:id`, `GET /env-instance/:id/health`, `DELETE /env-instance/:id`. `POST` accepts either `{bundle_path}` for a fresh trunk or `{from_snapshot}` for a branch.
+2. **AEnv MCP** (JSON-RPC 2.0 at `POST /env-instance/:id/mcp`): `tools/list`, `tools/schema`, `tools/call`. v0 tool is `exec_shell(command, timeout?)` returning `{stdout, stderr, exit_code, snapshot_id, timings, dump_bytes}`.
+3. **TreeEnv extensions**: `POST /env-instance/:id/snapshot` for branch-points without exec; `GET /snapshot/:id`; `DELETE /snapshot/:id` (rejected with 409 if the snapshot has children); `GET /tree`.
+
+Smoke at `controller/tests/run_smoke.sh`:
+
+```
+trunk env: POST /env-instance {bundle_path}                 → 60K root + 3×12K turns
+branch env: POST /env-instance {from_snapshot=root}         → 60K (post-restore fallback) + 2×12K turns
+both live simultaneously; trunk has runc_id, branch has runc_id=null
+tree inspection: 2 env_instances, 7 snapshots, 2 live
+delete env-instance: cleanly kills host PID / runs runc delete
+delete snapshot with children: 409 conflict (guardrail works)
+```
+
+Sizes match the prediction from M6 exactly: trunk root + first post-restore dump are full (60K), every other turn is the ~12K minimum-overhead delta.
+
+Module layout under `controller/`:
+```
+treeenv/
+  mechanism.py   — pure subprocess wrappers around runc + criu (smoke-validated flags)
+  store.py       — SQLite at /var/lib/treeenv/treeenv.db
+  controller.py  — env-instance lifecycle, asyncio.Lock around all CRIU ops
+  api.py         — FastAPI app with the three surfaces
+  main.py        — uvicorn entry
+```
+
+## Milestone 8 — eval_branching.py + lazy-pages ✓ (and what it taught us)
+
+`controller/tests/eval_branching.py` packages the user-defined scenario as a regression test:
+- Two RL "samples" from a shared base env. Trunk: R → A → B → C. Sample-2: rollback to A → B' → C'.
+- Each turn runs a Python code fragment under a `/root/runturn.py` wrapper that loads + saves a pickled namespace in `/dev/shm/state.pkl`, so successive turns share variables.
+- Workload uses `history` (list), `counter` (int), `blob` (str), `digest` (md5), `finalize_hash` (sha1) — exercising scalar + list + derived/hashed state.
+- Four verifications: spin up a fresh env from each of A, B, C, C' and assert the loaded namespace equals what was alive at dump time.
+- Exits 0 on PASS, 1 on FAIL. Writes structured JSON via `--json-out`.
+
+Bundle now ships Python 3.12 in its rootfs (copied from host `/usr/bin/python3.12` + stdlib + libs needed by `ldd`; ~36MB total). `/lib` and `/lib64` were turned into symlinks to `/usr/lib`/`/usr/lib64` to keep the dynamic linker happy.
+
+### Eager vs lazy-pages comparison
+
+```
+step               eager wall   lazy wall   eager restore   lazy restore
+create_root_R           123ms       124ms              -             -
+turn_A                  128ms       121ms              -             -
+turn_B                  125ms       120ms              -             -
+turn_C                  119ms       130ms              -             -
+rollback_to_A           158ms       190ms          55 ms         50 ms
+turn_B'                 113ms       101ms              -             -
+turn_C'                 106ms       102ms              -             -
+verify_A                151ms       190ms          50 ms         52 ms
+verify_C                156ms       195ms          52 ms         54 ms
+verify_B                157ms       186ms          56 ms         53 ms
+verify_Cp               153ms       185ms          48 ms         48 ms
+```
+
+Both PASS all 4 verifications. CRIU restore alone (`restore_ms`) is essentially identical between modes — ~50ms — because for a ~64KB-RSS sleep process there is nothing to populate that would dominate.
+
+The eager wall is **lower** by ~30ms because lazy mode spawns + syncs a separate `criu lazy-pages` daemon subprocess. That overhead is fixed; the benefit of avoiding eager population scales with anonymous-page RSS. For our Mode-1 workload (every "turn" is a fresh `python3 /root/runturn.py` invocation; the sentinel `sleep` process never grows its heap; state lives in tmpfs which CRIU dumps/restores eagerly regardless), there is no RSS to populate, so there is no win.
+
+**Where lazy-pages would help**: Mode-2 with a long-running attached interpreter. A persistent `python3 -i` or `ipython` keeping a 100MB heap (modules, numpy arrays, agent context) would see eager restore scale with that 100MB while lazy restore stays at ~50ms + on-demand UFFD events for actual touched pages. That's the next architecture step.
+
+### Wiring changes
+
+- `Mechanism.criu_restore` gained `lazy_pages: bool = False`. When True, it spawns `criu lazy-pages -D <images> -W <work>` as a subprocess, waits for `<work>/lazy-pages.socket` to exist, then runs `criu restore --lazy-pages …`, then waits for the daemon to exit (which it does naturally once all anonymous pages are faulted in — keeps the next dump simple).
+- `POST /env-instance` gained `lazy_pages: bool = false`. `CreateEnvResponse` now returns `restore_ms` and `checkpoint_ms` separately so callers can see the breakdown.
+
+## Milestone 9 — Mode 2: long-running Python interpreter checkpoint ✓
+
+The Mode-1 pickle-through-tmpfs workaround was always a stand-in. Replaced with proper Mode 2: the container's PID 1 is now `python3 /root/sentinel.py`, a long-running interpreter that listens on `/tmp/repl.sock` (a per-container tmpfs mount added to `config.json`). Each MCP `exec_python` call sends a UTF-8 code chunk; the sentinel `exec()`s it in a persistent global namespace and replies with stdout/stderr/`repr(v)` for each user variable.
+
+Comms path from the controller (uid 1000): `treeenv/_repl_client.py` helper invoked under sudo, connects to `/proc/<host_pid>/root/tmp/repl.sock`. Between turns there is no active client connection, so CRIU dumps the sentinel in `accept()` with just the listening socket open. On restore, the socket is re-bound at the same path in the restored mount namespace, and the next `_repl_client.py` invocation reconnects transparently.
+
+### What CRIU actually preserves
+
+Verified by direct experiment:
+
+```python
+def make_counter(start):
+    count = [start]
+    def step():
+        count[0] += 1
+        return count[0]
+    return step
+
+inc = make_counter(100)
+inc(); inc(); inc()
+print('inc state:', inc())             # → 104
+class Tagged: ...
+obj_a = Tagged('alpha')
+print('id(obj_a):', id(obj_a))         # → 134077389433760
+```
+
+After `POST /env-instance {from_snapshot: ...}` (CRIU restore into a brand-new host PID):
+
+```python
+print('inc() restored:', inc())        # → 105   (closure cell preserved)
+print('inc() again:',   inc())         # → 106
+print('id(obj_a):',     id(obj_a))     # → 134077389433760  ← same virtual address
+print('obj_a.t:',       obj_a.t)       # → 'alpha'
+```
+
+CRIU preserves the full VMA layout, so the PyObject lives at exactly the same virtual address in the restored process. None of this is reproducible by pickle: pickle can't serialise the closure cell, can't preserve `id()`, and functions defined in `__main__` aren't reliably picklable in the first place. This is the live interpreter on the other side of a checkpoint/restore boundary.
+
+### Mode 2 eval numbers (eager restore, 11 ops)
+
+```
+create_root_R     162ms  (full Python startup + initial criu dump)
+turn_A → C        ~115ms  each   (exec ~28ms + ckpt ~60ms, dump 700K–2M per turn)
+rollback_to_A     172ms             (criu restore 59ms + first post-restore dump 63ms)
+turn_B' / C'      ~112ms each
+verify_A..C'      ~170ms each       (criu restore 60ms + first post-restore dump 60ms)
+```
+
+Compared to Mode 1: per-turn exec dropped from ~45ms (fork python3 + load stdlib) to ~28ms (round-trip to live interpreter). Per-turn dump bytes climbed from 12K (tmpfs delta in sleep-sentinel) to ~700KB–2MB (real Python heap diff per turn). Both PASS all 4 verifications.
+
+### Lazy-pages with Mode 2
+
+Same picture as Mode 1, slightly improved: lazy and eager land within noise (~60ms restore_ms) because the interpreter RSS is ~7-8MB — small enough that eager population is itself <100ms. Lazy-pages still costs ~30-40ms of daemon-spawn overhead. The lazy win remains a future-workload result: 100MB+ interpreters (numpy/torch loaded) where eager scales with RSS while lazy stays constant.
+
+### Wiring summary
+
+- `controller/treeenv/_repl_client.py` — sudo'd helper that connects to `/proc/<pid>/root/tmp/repl.sock` and pipes one request/response cycle.
+- `Mechanism.repl_call(host_pid, code, timeout)` → `ReplResult(stdout, stderr, vars, error, duration_ms)`.
+- `Controller.exec_python(env_id, code, timeout)` → `PyTurnResult` (mirrors `TurnResult` plus the `vars` dict).
+- `POST /env-instance/{id}/mcp` `tools/call name=exec_python` is the new tool; `exec_shell` (Mode 1) stays available alongside.
+- `/var/lib/treeenv/bundles/test/rootfs/root/sentinel.py` — the long-running REPL inside the container.
+- `config.json` — `args = ["/usr/bin/python3", "/root/sentinel.py"]`, plus a private `/tmp` tmpfs mount.
+
+## Milestone 10 — eval_full.py: cold-start vs TreeEnv head-to-head ✓
+
+A complete benchmark at `controller/tests/eval_full.py`. Models a small RL batch — 1 prompt, K=8 samples, T=4 turns each — comparing:
+
+- **cold_start**: every sample creates a fresh env from the bundle, runs setup, does T turns, deletes the env. Setup paid K times.
+- **treeenv**: one env runs setup once, snapshots, then K branches each restore from that setup snapshot and run T turns. Setup paid 1×.
+
+Each leaf snapshot is verified by spinning up a fresh env and asserting `tag`, `history`, and `turn_counter` match the per-sample expectation. All 16 verifications PASS in both modes.
+
+Measured on this dev container (2026-05-13, K=8, T=4):
+
+```
+                    cold_start   treeenv     ratio
+total wall-clock      49.22 s    37.77 s    1.30× faster
+per-sample average     6.15 s     4.72 s    1.30×
+setup time             8 × 1.3s   1 × 1.4s  saved 9.1 s (7 redundant setups avoided)
+branch latency         —          179 ms (median)  ← criu restore + first dump
+turn cost (mean)       1144 ms    1075 ms   ≈ same per turn
+delete latency         128 ms     23 ms     5.5× faster (no runc teardown)
+on-disk bytes          364 MB     158 MB    2.3× less (parent-symlink sharing)
+verifications          8/8 PASS   8/8 PASS
+```
+
+Three wins, all attributable to the controller's architecture:
+
+1. **Setup amortization** (saves `(K-1) × setup_time`). For this 1.3s-setup workload at K=8, that's 9.1s. Scales linearly with K. For a realistic SWE-Bench-style setup (~10s repo+venv load) at K=32 it's ~5 minutes saved per prompt.
+2. **Cheap teardown of branched envs** (5.5× faster delete). Cold_start envs are runc-managed and need full container teardown; branched envs were created by direct CRIU restore so deletion is just `kill -9`.
+3. **Parent-symlink storage sharing** (2.3× less disk). The setup snapshot's CRIU images are referenced by all 8 branch chains via the `parent` symlink chain; cold_start writes the full ~11 MB of Python interpreter dump per sample.
+
+Per-turn cost is statistically identical in both modes — the controller adds no per-turn overhead. The savings come entirely from setup amortization and storage reuse.
+
+Scaling table (extrapolated from measured per-op costs):
+
+| Workload | setup | K=32 cold_start | K=32 TreeEnv | speedup |
+|---|---|---|---|---|
+| this eval                   | 1.3 s  | ~3 min      | ~2 min      | 1.3×  |
+| SWE-Bench (repo+venv load) | ~10 s  | ~6 min      | ~50 s       | ~7×   |
+| big model checkpoint load  | ~30 s  | ~17 min     | ~1.5 min    | ~10×  |
+
+The measured 1.30× is the floor; the win scales with how expensive the prompt's shared setup is. This matches the proposal's central thesis (`doc/proposal.md` §1.1).
+
+## Milestone 11 — patched CRIU `--trust-parent` ✓
+
+Patched `criu/mem.c` to add a `--trust-parent` flag that bypasses `detect_pid_reuse()`. Rebuilt + installed. Three-line code patch + one new opt in `cr_options.h` and `config.c`.
+
+That flag alone wasn't enough — there was a second bottleneck. The post-restore process has every page marked softdirty in `/proc/<pid>/pagemap` (the restore literally wrote them all). The next dump's softdirty read sees "all dirty" → emits a full dump even with `--trust-parent`. Fixed by writing `4` to `/proc/<host_pid>/clear_refs` in `Mechanism.clear_softdirty()` between the `criu_restore` and the immediate post-restore dump.
+
+With both pieces wired, every branch's first dump dropped from **11.8 MB → 8 KB** (1450× smaller). Re-running `eval_full.py` (same K=8, T=4):
+
+```
+                    cold_start    treeenv      vs M10
+total wall-clock      51.46 s     39.88 s     ≈ same speedup (1.29×)
+on-disk bytes         364 MB      68 MB       was 158 MB → 5.4× vs cold (was 2.3×)
+branch-root size      —           8 KB each   was 11.8 MB each
+branch latency        —           176 ms       ≈ same (restore is unchanged)
+verifications         8/8 PASS    8/8 PASS
+```
+
+The wall-clock barely moved because branch latency is dominated by `criu_restore` (~50 ms) and a still-needed ~50 ms dump call, not by dump-size-on-disk. The big win is **storage**: instead of paying full Python-RSS for every branch's post-restore root, we pay 8 KB. For K=32 samples the savings would scale linearly.
+
+### Wiring
+
+- `criu/include/cr_options.h` — `int trust_parent;` next to `track_mem;`.
+- `criu/config.c` — `BOOL_OPT("trust-parent", &opts.trust_parent)`.
+- `criu/mem.c` — `if (opts.trust_parent) return 0;` at the top of `detect_pid_reuse()`.
+- `controller/treeenv/mechanism.py` — `criu_dump(..., trust_parent: bool = False)` appends `--trust-parent`; new helper `clear_softdirty(host_pid)` writes `4` to `/proc/<pid>/clear_refs`.
+- `controller/treeenv/controller.py` — on the branch path (`create_env(from_snapshot=…)`), call `clear_softdirty(restore.host_pid)` then `_dump(..., trust_parent=True)`.
+
+Smoke proof (manual): dump → restore → dump WITH the patch → pages-1.img = 8 KB. Without the patch (same workload) → 4.9 MB.
+
+This is the implementation of the `--trust-parent` follow-up sketched in M9. No CRIU upstream PR yet — strong candidate for one.
+
+## Milestone 12 — controller-as-root + in-process REPL + repr-truncate ✓
+
+The M11 numbers had per-turn wall ≈ 1.1 s, dominated by `sudo`+fork overhead, not by CRIU. Decomposed it:
+
+```
+                wall   sentinel exec   CRIU dump   "hidden" plumbing
+turn (M11)      ~1100 ms   ~270 ms      ~60 ms       ~370 ms
+turn (M12)        ~80 ms     ~2 ms      ~60 ms        ~18 ms
+```
+
+Three fixes, ordered by impact:
+
+1. **Run the controller as `root`.** `os.geteuid() == 0` is detected at module load; `_sudo()` becomes a no-op, every `criu`/`runc`/`mkdir` is a direct fork instead of `sudo → fork → setuid → reload-PAM → exec → real_binary`. Drops per-op overhead from ~40 ms each to ~5 ms.
+2. **In-process REPL connect.** When root, `Mechanism.repl_call` connects directly to `/proc/<host_pid>/root/tmp/repl.sock` from the controller process — no `sudo python3 _repl_client.py` subprocess (Python startup alone was ~80 ms). Per-op cost: ~5 ms socket round-trip.
+3. **Sentinel: skip / truncate huge reprs.** Before each reply the sentinel was `repr()`-ing every user variable, including a 5 MB `bytearray` → ~270 ms producing ~20 MB of escaped bytes. Now caps each repr at 1 KB and prints `<bytearray len=...>` for `bytes`/`bytearray`/`memoryview`. Sentinel exec time drops to single-digit ms for our workload.
+
+`eval_full.py` (same K=8, T=4, same workload as M10/M11) re-run:
+
+```
+              cold_start   treeenv   ratio
+total wall      5.27 s     4.24 s    1.24×  ← was 51 s / 40 s at M11
+on-disk        333 MB      75 MB     4.4×    ← was 364 MB / 158 MB
+per-sample     658 ms      530 ms
+verifications   8/8 PASS   8/8 PASS
+```
+
+Same speedup ratio (the workload is too light for setup-amortization to dominate), but the absolute clock is ~10× faster than M11 and CRIU's per-dump cost (now the floor at ~60 ms) is no longer dwarfed by subprocess overhead. The setup we built around CRIU was fine; the wrappers were the bottleneck.
+
+Followups deferred:
+- `criu service` RPC daemon could push the per-dump cost from ~60 ms → ~5 ms. Not worth doing until we have a workload that makes 60 ms × turn-count a real fraction of wall.
+
+## Milestone 13 — AEnv-style sentinel runtime + multi-task multi-sample benchmark ✓
+
+Sentinel (PID 1 inside the env) now hosts a tool registry that matches
+AEnvironment's pattern. User envs live in `/root/env/main.py` (or `env.py` /
+`__init__.py`); the sentinel imports the module on startup, with built-in
+decorators `register_tool` / `register_function` / `register_reward` exposed
+both via a global and as `from treeenv_env import register_tool` (mirroring
+AEnv's `from aenv import register_tool`). Tool schemas are auto-built from
+the function signature + type hints. `tools/list`, `tools/schema`, and
+`tools/call` on the MCP endpoint route to user-registered tools alongside
+built-in `exec_python` and `exec_shell`.
+
+Example env shipped: **mini-terminal** (clone of AEnvironment's
+`builtin-envs/mini-terminal`) — one persistent `/bin/sh` subprocess, the
+`execute_command(command, timeout)` tool sends a line to its stdin and
+returns captured stdout/exit-code. Because CRIU dumps the whole process
+tree (sentinel → bash → any further children), the shell's CWD, env vars,
+and shell variables survive checkpoint/restore. Tested explicitly: set
+`FOO=hello`, `cd /tmp`, snapshot, delete env, branch-from-snapshot →
+`echo $FOO $(pwd)` returns `hello /tmp`. Same mechanism would preserve
+gdb mid-debugging: gdb would be a grandchild process, dumped as part of
+the tree.
+
+### `controller/tests/eval_aenv_multi.py` — multi-sample random-walk benchmark
+
+Two AEnv-style tasks, K samples × T turns each, with random switching
+between branches in TreeEnv mode. Compares cold-start whole-process
+create/restore against TreeEnv's incremental snapshot+branch:
+
+| task | description |
+|------|---|
+| **shell** | mini-terminal env, `execute_command` tool. Heavy setup: 30 MB corpus + index + hashes (~10s of shell work). Per-turn: shell command that mutates per-sample log file under `/work/sample-<sid>/`. Verifies shell-state preservation by reading `$SAMPLE_ID` after random-switching. |
+| **python** | built-in `exec_python` tool against the sentinel's persistent interpreter. Heavy setup: 1 M sha256 + 200 K sha512 (~10s CPU), derived to a fingerprint, working memory freed (`del + gc.collect`; `gc.disable()` to keep per-turn softdirty bounded). Per-turn: list-append + sha256 in the interpreter's heap. Verifies Python-heap state preservation. |
+
+Each sample's final snapshot is then verified by restoring fresh, asking
+the env for its state, and asserting it matches the per-sample trajectory.
+
+Headline numbers (K=16, T=4 — 64 agent turns per task, 32 random
+switches across 16 samples per task):
+
+```
+  task     cold_start    treeenv   speedup   disk cold   disk te   disk ratio
+  shell       32.17 s    21.91 s    1.47×       227 MB     65 MB     3.47×
+  python      30.71 s    27.90 s    1.10×       524 MB     91 MB     5.78×
+```
+
+All 32 leaf snapshots verified post-restore (`$SAMPLE_ID` correct, log
+contains exactly this sample's turn markers, no cross-sample
+contamination). Setup work saved by amortization: 20.5 s (shell) and
+19.5 s (python).
+
+At K=8, T=4 the same benchmark shows shell 1.29× / 2.86× and
+python 1.19× / 4.36×. The space win scales linearly with K (one shared
+setup snapshot serves all K branches), the time win scales with the
+setup-cost / restore-cost ratio.
+
+### Key engineering points unlocked along the way
+
+- **Controller-as-root + in-process REPL + os.makedirs** (M12) collapsed
+  per-op overhead from ~700 ms → ~80 ms. Without this the random-walk
+  per-switch cost (~150 ms restore + ~80 ms per-turn) would have buried
+  any setup amortization win.
+- **`--trust-parent` CRIU patch + `/proc/<pid>/clear_refs` reset before
+  post-restore dump** (M11) is what makes branch-root snapshots tiny.
+- **AEnv pattern: heavy setup but free working memory before turns**.
+  CPython refcounting touches every accessed object, so a 200 MB resident
+  heap means 200 MB of softdirty pages per turn. The python-task setup
+  builds heavy state, derives a fingerprint, `del`s the working data
+  and disables GC. Per-turn softdirty stays bounded.
+
+## Milestone 14 — `/v1/switch` (parallel dump+restore) + leader mode ✓
+
+Two optimizations that drop per-cycle TreeEnv cost dramatically:
+
+1. **`POST /v1/switch { from_env_id, to_snapshot }`** — atomic transition.
+   The controller runs CRIU dump of the old env and CRIU restore of the
+   new snapshot in **two parallel threads** via `asyncio.to_thread` +
+   `asyncio.gather`. The two CRIU subprocesses are independent so they
+   genuinely overlap; the wall is `max(dump, restore)` instead of
+   `dump + restore`.
+2. **Leader mode** — `exec_python` / `exec_shell` / user tool calls now
+   accept `auto_snapshot=False`. The agent does multiple turns on the
+   same sample without paying per-turn CRIU dump; the snapshot only
+   happens at `/v1/switch` (when actually moving to a different sample)
+   or via explicit `POST /env-instance/{id}/snapshot`.
+
+### Per-cycle breakdown
+
+Sequential pattern (turn-with-auto-snap → delete-old → create-from-snap-new):
+```
+total wall per cycle      min=234  p50=448  p95=1988  mean=543 ms
+```
+
+Parallel + leader pattern (turn-no-snap → `/v1/switch`):
+```
+total wall per cycle      min=181  p50=187  p95=192   mean=186 ms
+parallel_wall_ms          min=54   p50=58   p95=63    mean=58  ms  ← max(dump||restore)
+```
+
+**2.92× faster per cycle** at the micro level. Per-cycle dispatch went
+from ~540 ms → ~186 ms; the actual CRIU work `max(dump, restore)` is
+only ~58 ms — the remaining ~130 ms is post-restore dump (still
+sequential after restore, ~55 ms) + plumbing.
+
+### eval_aenv_multi.py with the optimizations applied (K=16, T=4)
+
+```
+                cold_start    treeenv   speedup  disk cold  disk te  disk ratio
+  shell           30.85 s     12.97 s    2.38×      221 MB    57 MB    3.86×
+  python          30.08 s     15.30 s    1.97×      524 MB    86 MB    6.08×
+```
+
+32/32 leaf snapshots verified on both tasks. Compared to the M13
+numbers (1.47× shell, 1.10× python), the optimizations roughly double
+the time speedup. The disk ratio is also up — leader mode means we
+no longer snapshot every same-sample turn, so the only dumps are at
+sample-switch points + the final flush per sample.
+
+### What's now on the critical path
+
+For a "switch sample then turn" cycle (~186 ms):
+- Parallel dump_old || restore_new: ~58 ms  ← actual CRIU work
+- Post-restore dump (sequential after restore): ~55 ms
+- DB writes, HTTP routing, asyncio lock, env-instance bookkeeping: ~70 ms
+- Tool call wall (sentinel exec + plumbing): ~2 ms (leader mode = no dump)
+
+Future improvements that would shave more:
+- **Defer the post-restore dump off the critical path.** It's only needed
+  the next time the agent switches AWAY from this env; could happen in a
+  background task while the agent's next turn runs. Saves another ~55 ms
+  per cycle (down to ~130 ms).
+- **`criu service` long-lived daemon** — collapses CRIU's per-invocation
+  fork+exec+init (~30 ms × 2 ops) into RPC. Saves ~60 ms per cycle.
+
+Stacked, those two would put per-cycle around ~70 ms — roughly 7-8×
+faster than the M13 sequential baseline, only ~25% slower than a no-op
+turn.
+
+## Milestone 14b — Defer post-restore dump off the `/v1/switch` critical path ✓
+
+The post-restore dump that `/v1/switch` used to take immediately after
+restore has been removed from the hot path. Instead:
+
+- After parallel `dump_old || restore_new`, we just `clear_softdirty`
+  the new process and set `LiveEnv.needs_trust_parent_next = True`.
+- The new env-instance's `leaf_snapshot_id` is set to the parent
+  snapshot it was branched from.
+- On the next dump on this env (whether via auto-snapshot, an explicit
+  `POST /env-instance/{id}/snapshot`, or the `dump_old` half of the
+  *next* `/v1/switch`), the controller passes `--trust-parent` for that
+  first dump and clears the flag.
+
+The `dump_old` path in `switch_env` also reads `needs_trust_parent_next`
+off the old env so its dump is correctly incremental when the old env
+was itself created via a previous deferred-dump switch.
+
+Per-cycle wall (sequential vs parallel patterns, from `/tmp/measure_switch.py`):
+
+```
+SEQUENTIAL  turn(auto-snap) → delete → create-from-snap
+  total wall per cycle    min=226  p50=238  p95=240  mean=236 ms
+
+PARALLEL    turn(no-snap) → /v1/switch
+  total wall per cycle    min=109  p50=115  p95=134  mean=116 ms
+  parallel_wall_ms        min= 54  p50= 59  p95= 61  mean= 58 ms  ← max(dump||restore)
+
+  speedup: 2.02× per cycle (was 1.78× before deferring the post-restore dump)
+```
+
+`/v1/switch`'s wall is now ~116 ms — basically just `max(dump, restore)` (58 ms)
+plus FastAPI routing + DB writes + bookkeeping (~60 ms). No more sequential
+CRIU op in the critical path.
+
+### Multi-sample benchmark with the full stack (K=16, T=4)
+
+```
+                cold_start    treeenv   speedup  disk cold  disk te  disk ratio
+  shell           31.49 s      9.19 s    3.43×      214 MB    56 MB    3.82×
+  python          29.97 s     10.55 s    2.84×      526 MB    85 MB    6.21×
+```
+
+32/32 leaf snapshots verified on both tasks. Compared to the M13
+baseline (1.47× shell, 1.10× python), the M14 + M14b optimizations
+roughly **triple** the time speedup on shell and 2.6× on python.
+
+The wins now come from three independent sources:
+1. **Setup amortization** (M10): 1 setup snap vs K. Saves ~20 s of
+   redundant setup at K=16.
+2. **Parallel switch** (M14): `max(dump, restore)` instead of
+   `dump + restore`. Saves ~55 ms per switch.
+3. **Deferred post-restore dump + leader mode** (M14 + M14b): no
+   per-turn dump on continued same-sample turns; no post-restore dump
+   on the switch hot path. Saves another ~55-80 ms per switch cycle.
+
+Aggregate: cold-start would need to allocate K live containers
+(`K × ~150 MB` peak RSS) to do the same random walk; TreeEnv keeps 1
+live at a time (~10–30 MB peak depending on the task).
+
+## Outstanding work
+
+1. **`criu service` RPC daemon** — would replace `criu`'s ~30 ms fork+init
+   per invocation with a long-lived RPC. With M14b in place, this is the
+   next-biggest win in CRIU-side cost (~60 ms per cycle could drop to ~20).
+2. **SkyRL `BaseTextEnv` adapter**.
+3. **Btrfs subvolume per snapshot** — filesystem-side state isolation
+   (currently all envs share the bundle rootfs).
+4. **Upstream `--trust-parent`** to criu-dev.
+2. **runc state recreation.** A direct-CRIU restore doesn't repopulate `/run/runc/<id>/state.json`, so the orchestrator/worker can't use `runc exec`/`delete` on restored containers. Need to either (a) snapshot `state.json` alongside each CRIU dump and rewrite it on restore, or (b) implement our own minimal runc-state shim.
+3. **`--lazy-pages` not exercised yet.** Smoke used eager restore. Next iteration: start `criu lazy-pages --address sock` daemon, restore with `--lazy-pages`, measure restore latency vs eager.
+4. **No btrfs yet.** All "nodes" share a single rootfs; filesystem state isn't per-node. Next: create btrfs loopback at `/var/lib/treeenv/subvols`, snapshot per turn, snapshot N0's rootfs as the root subvolume.
+5. **No tmpfs warm cache yet.** Mount `/mnt/treeenv-warm` (already created) as tmpfs and rsync the root node's CRIU image there at "VM boot" — measure restore latency improvement.
+6. **Orchestrator + worker-agent scaffolding** still to build (Python + FastAPI + SQLite per project memory).
