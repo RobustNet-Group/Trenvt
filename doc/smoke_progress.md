@@ -697,15 +697,107 @@ Cumulative speedup over the M10 baseline (1.47× shell, 1.10× python):
 **3.5× on shell, 3.4× on python** for time, with **3.9× / 6.2×** less
 disk.
 
+## Milestone 16 — `criu service` RPC investigation ✗ (negative result)
+
+Tested CRIU's long-lived service daemon. Hypothesis: replacing each
+subprocess `criu dump`/`criu restore` with a Unix-socket RPC call would
+eliminate the per-invocation `fork + execvp + criu_init` cost (~30 ms
+estimated).
+
+Implementation explored:
+
+- Extended the `--trust-parent` patch to also expose the option via the
+  RPC protobuf (added `trust_parent` field to `images/rpc.proto` and the
+  corresponding `req->trust_parent → opts.trust_parent` copy in
+  `criu/cr-service.c`). Rebuilt CRIU, regenerated `pycriu/rpc_pb2.py`.
+- Wrote `/tmp/swrk_smoke.py` that runs the same 10 incremental dumps
+  through both paths against the busybox + python sentinel container.
+
+Measured result:
+
+```
+fork (subprocess):       mean=58.9  p50=58.6  min=55.0 ms
+RPC (criu service):      mean=54.4  p50=55.9  min=49.7 ms
+
+speedup: 1.08× faster via RPC — saves ~5 ms per dump
+```
+
+The CRIU binary's startup cost on this kernel is much smaller than the
+~30 ms we estimated — probably ~5 ms of fork+exec+`criu_init`. The
+remaining ~50 ms is the actual dump work (scan VMAs, write pages,
+tar tmpfs). RPC moves the ~5 ms off the critical path but the dump
+work stays the same. Total cycle savings would be 5 ms / 61 ms = 8%.
+
+Decision: **not worth the cost** under CLAUDE.md's lightweight criterion.
+A `criu service` daemon adds:
+
+- A new long-lived privileged process the controller has to manage.
+- Failure handling (daemon dies → all in-flight dumps fail).
+- Protobuf wire-protocol coupling (more patch surface for
+  `--trust-parent` and any future CRIU options).
+- ~250 lines of integration code.
+
+For an 8% per-cycle win on the most-aggressive switching workload. The
+RPC option remains in the CRIU patch (cheap to keep — five extra lines)
+for anyone who wants to use it; the controller stays on the simpler
+subprocess path.
+
+Reverting this and moving on to the next item.
+
+## Milestone 17 — SkyRL `BaseTextEnv` adapter ✓
+
+`controller/treeenv/skyrl_adapter.py` exposes `TreeEnvBaseTextEnv` —
+a duck-typed `BaseTextEnv` subclass that wraps the AEnv-compatible MCP
+endpoint. A SkyRL-Gym trainer can now use TreeEnv without writing any
+HTTP plumbing: it just instantiates `TreeEnvBaseTextEnv`, calls
+`init()`/`step(action)`/`close()`, and the adapter routes every step
+through `/env-instance/{id}/mcp tools/call`.
+
+Default action parser supports three formats: JSON `{"tool": …, "args": …}`,
+fenced ```` ```json ```` block, or bare string (treated as `command`
+arg of the configured default tool). Override `parse_action`,
+`format_tool_result`, and `compute_reward` for custom flavors.
+
+We intentionally do **not** depend on `skyrl_gym` at import time —
+`TreeEnvBaseTextEnv` duck-types the protocol so users without
+SkyRL installed can still use the class standalone (or compose it
+with `skyrl_gym.Env` via multiple inheritance).
+
+### TreeEnv-only extension on top of SkyRL
+
+`env.branch()` forks a sibling env-instance from the current snapshot
+and copies the conversation history over. The sibling is independent
+on the controller side (its own CRIU-restored process). Verified in
+`tests/test_skyrl_adapter.py`:
+
+```
+parent env: export FOO=hello              → snap A
+parent env: echo $FOO                     → "FOO is hello"
+sibling = parent.branch()                 → forked from snap A
+sibling: echo $FOO                        → "branch sees hello"
+parent: export FOO=mutated                → parent's bash mutates
+sibling: echo $FOO                        → "sibling still sees hello"  ✓
+```
+
+Same mechanism as `/v1/switch` underneath — `branch()` calls
+`POST /env-instance {from_snapshot=current_leaf}` which CRIU-restores
+the parent's captured process tree.
+
+This closes the framework-integration loop: out-of-process trainers
+(SkyRL, AReaL, anything using `BaseTextEnv`-shaped envs) can drive
+TreeEnv as if it were any other env, with branching/snapshot as an
+optional out-of-band capability that tree-search algorithms can
+opt into.
+
 ## Outstanding work
 
-1. **`criu service` RPC daemon** — would replace CRIU's ~30 ms
-   per-invocation fork+init with a long-lived RPC. With M15 in place,
-   this is the only remaining non-CRIU cost in the per-cycle wall.
-2. **SkyRL `BaseTextEnv` adapter**.
-3. **Btrfs subvolume per snapshot** — filesystem-side state isolation
-   (currently all envs share the bundle rootfs).
-4. **Upstream `--trust-parent`** to criu-dev.
+1. **Btrfs subvolume per snapshot** — filesystem-side state isolation.
+   Currently the bundle rootfs is shared across all envs, so writes to
+   `/work` (or any rootfs path that isn't a private tmpfs mount) are
+   visible to all branches. Workaround in benchmarks is per-sample
+   subdirs; real RL tasks (SWE-bench-style file edits) would need
+   per-env writable layers (overlayfs or btrfs CoW).
+2. **Upstream `--trust-parent`** to criu-dev.
 2. **runc state recreation.** A direct-CRIU restore doesn't repopulate `/run/runc/<id>/state.json`, so the orchestrator/worker can't use `runc exec`/`delete` on restored containers. Need to either (a) snapshot `state.json` alongside each CRIU dump and rewrite it on restore, or (b) implement our own minimal runc-state shim.
 3. **`--lazy-pages` not exercised yet.** Smoke used eager restore. Next iteration: start `criu lazy-pages --address sock` daemon, restore with `--lazy-pages`, measure restore latency vs eager.
 4. **No btrfs yet.** All "nodes" share a single rootfs; filesystem state isn't per-node. Next: create btrfs loopback at `/var/lib/treeenv/subvols`, snapshot per turn, snapshot N0's rootfs as the root subvolume.
