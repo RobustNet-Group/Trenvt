@@ -490,9 +490,15 @@ def reset_controller() -> None:
     subprocess.run(["sudo", "pkill", "-9", "-f", "python -m treeenv.main"],
                    check=False)
     subprocess.run(["sudo", "rm", "-rf",
-                    "/var/lib/treeenv/nodes", "/var/lib/treeenv/treeenv.db",
+                    "/var/lib/treeenv/nodes",
+                    "/var/lib/treeenv/sockets",
+                    "/var/lib/treeenv/treeenv.db",
+                    "/var/lib/treeenv/treeenv.db-wal",
+                    "/var/lib/treeenv/treeenv.db-shm",
                     "/tmp/treeenv-server.log"], check=False)
-    subprocess.run(["sudo", "mkdir", "-p", "/var/lib/treeenv/nodes"], check=True)
+    subprocess.run(["sudo", "mkdir", "-p",
+                    "/var/lib/treeenv/nodes",
+                    "/var/lib/treeenv/sockets"], check=True)
     time.sleep(0.5)
     subprocess.Popen(
         ["sudo", "bash", "-c",

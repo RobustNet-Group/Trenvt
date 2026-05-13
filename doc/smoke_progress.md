@@ -789,6 +789,96 @@ TreeEnv as if it were any other env, with branching/snapshot as an
 optional out-of-band capability that tree-search algorithms can
 opt into.
 
+## Milestone 18 — clean rebuild: PTY portal + `treeenv` CLI + non-root path retired ✓
+
+Cleanup pass requested by the user: "remove the legacy files, put them to
+`.legacy/` and rebuild the system with a clean and elegant implementation
+with all our understanding so far. Keep the interaction portal simple and
+intuitive. Like if I ask `/restore <sample_id>`, it restore the env and
+directly return me the pty addr."
+
+### What changed
+
+1. **`.legacy/`** — moved the now-superseded files (older demos, the v0
+   shell smoke, `_repl_client.py` non-root helper, `eval_full.py`,
+   `eval_branching.py`) out of the active tree. `controller/tests/`
+   keeps only `eval_aenv_multi.py` (benchmark of record) and
+   `test_skyrl_adapter.py`. `.legacy/README.md` indexes what's there.
+
+2. **`mechanism.py` non-root fallback retired.** Controller is launched
+   as root by `scripts/run_controller.sh`; there's no other supported
+   path. Dropped `_sudo()`, `_IS_ROOT` guards, `_sentinel_subproc()` and
+   `_repl_client.py`. Everything is now a single straight code path:
+   direct `subprocess.run(["criu", …])`, direct `os.kill`, direct
+   `socket.connect("/proc/<pid>/root/tmp/<sock>")`. The
+   `kill_pid_fast` / `kill_pid` duo collapsed to one `kill_pid` that
+   uses `os.kill`. Net diff: -90 lines.
+
+3. **PTY attach portal in the sentinel.** New listener inside the
+   container at `/tmp/attach.sock`. On client connect, the sentinel
+   forks `bash -i` on an `os.openpty()` pair (after symlinking
+   `/dev/ptmx → pts/ptmx` to point at the container's `newinstance`
+   devpts), and bridges bytes between the client socket and the pty
+   master. Wire format: `0x00 + len + data` for keyboard input,
+   `0x01 + rows + cols` for SIGWINCH-driven resize. Detach kills the
+   bash and closes the pty.
+
+   **Why lazy** (spawn-on-attach, not at sentinel boot): CRIU refuses
+   to dump a process tree where the ctty's session and the pty master
+   live in different sessions — and `pty.fork()` deliberately puts
+   them there (so bash gets job control). The cure was to keep the
+   pty out of the snapshot tree entirely between attach sessions:
+   no pty open at dump time → no ctty conflict → snapshots stay
+   incremental. Verified end-to-end (attach → `echo $((1+2))` →
+   `PTY_WORKS=3` echoed; detach → `treeenv snap` succeeds).
+
+4. **Host-side stable attach path.** The controller publishes a
+   per-env symlink at `/var/lib/treeenv/sockets/<env_id>.sock` →
+   `/proc/<host_pid>/root/tmp/attach.sock`. Refreshed on
+   create/branch/switch, removed on destroy. Callers never have to
+   look up the host_pid.
+
+5. **`POST /v1/restore` — the marquee one-liner.** Returns
+   `{env_id, attach_path, host_pid}` so a CLI can pipe straight from
+   a snapshot id into an interactive shell. Same plumbing as
+   `POST /env-instance {from_snapshot: …}`, but the response shape
+   foregrounds the attach path.
+
+6. **`treeenv` CLI** at `controller/treeenv/cli.py` (entry point
+   `scripts/treeenv`). One file, stdlib-only, talks to the controller
+   over HTTP. Subcommands:
+   - `up` — launch the controller (delegates to `run_controller.sh`)
+   - `new [--bundle …]` — create a fresh env; prints `env_id ⇥ attach_path`
+   - `restore <snap_id>` — restore from a snapshot; prints `env_id ⇥ attach_path`
+   - `attach <env_id|path>` — interactive PTY session, Ctrl-] to detach
+   - `exec <env_id> '<cmd>'` — one-shot shell via MCP `tools/call`
+   - `py <env_id> '<code>'` — one-shot Python via MCP `tools/call`
+   - `snap <env_id>` — take a snapshot
+   - `switch <env_id> <snap>` — atomic dump+restore (`/v1/switch`)
+   - `ls` — list env-instances (with LIVE marker)
+   - `tree` — snapshot tree with KB and live-leaf markers
+   - `rm <env_id>` — destroy a live env
+   `--json` on any command emits the raw JSON for scripting.
+
+### Result
+
+```
+$ scripts/treeenv new
+env-3f5025f72017    /var/lib/treeenv/sockets/env-3f5025f72017.sock
+$ scripts/treeenv py env-3f5025f72017 'import os; os.environ["X"]="hi"; print("set")'
+set
+$ scripts/treeenv snap env-3f5025f72017
+snap-832e163fdca6
+$ scripts/treeenv restore snap-832e163fdca6
+env-26aa9f117a29    /var/lib/treeenv/sockets/env-26aa9f117a29.sock
+$ scripts/treeenv py env-26aa9f117a29 'import os; print("survived:", os.environ.get("X"))'
+survived: hi
+```
+
+Bench unchanged after the refactor — `eval_aenv_multi K=8 T=4`:
+shell **4.41×** speedup / **4.29×** disk, python **3.23×** / **4.76×**.
+All 16 leaf snapshots verified. No regressions in the hot path.
+
 ## Outstanding work
 
 1. **Btrfs subvolume per snapshot** — filesystem-side state isolation.

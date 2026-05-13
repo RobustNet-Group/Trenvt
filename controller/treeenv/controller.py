@@ -94,14 +94,40 @@ class Controller:
         self,
         nodes_dir: str = "/var/lib/treeenv/nodes",
         db_path: str = "/var/lib/treeenv/treeenv.db",
+        sockets_dir: str = "/var/lib/treeenv/sockets",
         mechanism: Mechanism | None = None,
     ) -> None:
         self.nodes_dir = nodes_dir
+        self.sockets_dir = sockets_dir
         Path(nodes_dir).mkdir(parents=True, exist_ok=True)
+        Path(sockets_dir).mkdir(parents=True, exist_ok=True)
         self.store = Store(db_path)
         self.mech = mechanism or Mechanism()
         self.live: dict[str, LiveEnv] = {}
         self.lock = asyncio.Lock()
+
+    def attach_path(self, env_id: str) -> str:
+        """Stable host-side path for the env's PTY attach socket. The path
+        is a symlink into /proc/<host_pid>/root/tmp/attach.sock, kept in
+        sync as the host_pid changes across switch/restore."""
+        return os.path.join(self.sockets_dir, f"{env_id}.sock")
+
+    def _publish_attach(self, env_id: str, host_pid: int) -> str:
+        """Create/refresh the per-env attach symlink. Returns the host path."""
+        link = self.attach_path(env_id)
+        target = f"/proc/{host_pid}/root/tmp/attach.sock"
+        try:
+            os.unlink(link)
+        except FileNotFoundError:
+            pass
+        os.symlink(target, link)
+        return link
+
+    def _unpublish_attach(self, env_id: str) -> None:
+        try:
+            os.unlink(self.attach_path(env_id))
+        except FileNotFoundError:
+            pass
 
     # ---------------- helpers ----------------
 
@@ -141,6 +167,7 @@ class Controller:
                     runc_id=runc_id,
                     bundle_rootfs=self._bundle_rootfs(bundle_path),
                 )
+                self._publish_attach(env_id, host_pid)
                 env = EnvInstance(
                     id=env_id,
                     bundle_path=bundle_path,
@@ -189,6 +216,7 @@ class Controller:
                     runc_id=None,
                     bundle_rootfs=bundle_rootfs,
                 )
+                self._publish_attach(env_id, restore.host_pid)
                 env = EnvInstance(
                     id=env_id,
                     bundle_path=bundle_path,
@@ -350,6 +378,8 @@ class Controller:
                 bundle_rootfs=new_bundle_rootfs,
                 needs_trust_parent_next=True,
             )
+            self._unpublish_attach(from_env_id)
+            self._publish_attach(new_env_id, restore_res.host_pid)
             phases["total_inside_lock_ms"] = (time.monotonic() - t_enter) * 1000
             self._switch_phase_ms = phases
 
@@ -371,6 +401,7 @@ class Controller:
                 self.mech.runc_delete(live.runc_id)
             else:
                 self.mech.kill_pid(live.host_pid)
+            self._unpublish_attach(env_id)
             self.store.delete_env(env_id)
 
     def get_env(self, env_id: str) -> EnvInstance | None:
@@ -610,15 +641,9 @@ class Controller:
                         f"snapshot {snap_id} is the leaf of live env {live.env_id}"
                     )
             self.store.delete_snapshot(snap_id)
-            # Best-effort cleanup of on-disk dump dir.
+            # Best-effort cleanup of on-disk dump dir (root-owned by CRIU).
             try:
-                base = os.path.dirname(snap.image_dir)
                 import shutil
-                self.mech_rmtree(base)
+                shutil.rmtree(os.path.dirname(snap.image_dir), ignore_errors=True)
             except Exception:
                 pass
-
-    def mech_rmtree(self, path: str) -> None:
-        # The dump dirs are root-owned (criu writes them as root).
-        import subprocess
-        subprocess.run(["sudo", "-n", "rm", "-rf", path], check=False)

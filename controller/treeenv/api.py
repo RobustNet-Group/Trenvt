@@ -32,8 +32,18 @@ class CreateEnvBody(BaseModel):
 class CreateEnvResponse(BaseModel):
     env_id: str
     root_snapshot_id: str
+    attach_path: str                     # host path to the env's PTY socket
+    host_pid: int
     restore_ms: float | None = None      # populated when branching
     checkpoint_ms: float | None = None   # the initial dump after create/restore
+
+
+class RestoreBody(BaseModel):
+    """Restore from a snapshot. Sugar over POST /env-instance with
+    from_snapshot set. Returns the attach socket path so callers can
+    pipe a terminal straight into the restored env."""
+    snapshot_id: str
+    lazy_pages: bool = False
 
 
 class SwitchBody(BaseModel):
@@ -48,6 +58,7 @@ class SwitchResponse(BaseModel):
     new_env_id: str
     new_root_snapshot_id: str
     old_leaf_snapshot_id: str
+    attach_path: str
     dump_ms: float
     restore_ms: float
     post_restore_dump_ms: float
@@ -62,6 +73,7 @@ class EnvInstanceView(BaseModel):
     branched_from: str | None
     leaf_snapshot_id: str | None
     host_pid: int | None
+    attach_path: str | None
     created_at: str
 
 
@@ -124,9 +136,34 @@ def make_app(controller: Controller) -> FastAPI:
             )
         except ControllerError as e:
             raise HTTPException(400, str(e))
+        live = controller.live[result.env.id]
         return CreateEnvResponse(
             env_id=result.env.id,
             root_snapshot_id=result.snapshot.id,
+            attach_path=controller.attach_path(result.env.id),
+            host_pid=live.host_pid,
+            restore_ms=result.restore_ms,
+            checkpoint_ms=result.checkpoint_ms,
+        )
+
+    @app.post("/v1/restore", response_model=CreateEnvResponse)
+    async def restore(body: RestoreBody) -> CreateEnvResponse:
+        """Restore a fresh env-instance from a snapshot and return the
+        attach socket path. This is the "give me a live env at this state,
+        right now" entry point."""
+        try:
+            result = await controller.create_env(
+                bundle_path="", from_snapshot=body.snapshot_id,
+                lazy_pages=body.lazy_pages,
+            )
+        except ControllerError as e:
+            raise HTTPException(404, str(e))
+        live = controller.live[result.env.id]
+        return CreateEnvResponse(
+            env_id=result.env.id,
+            root_snapshot_id=result.snapshot.id,
+            attach_path=controller.attach_path(result.env.id),
+            host_pid=live.host_pid,
             restore_ms=result.restore_ms,
             checkpoint_ms=result.checkpoint_ms,
         )
@@ -144,6 +181,7 @@ def make_app(controller: Controller) -> FastAPI:
             branched_from=env.branched_from,
             leaf_snapshot_id=live.leaf_snapshot_id if live else None,
             host_pid=live.host_pid if live else None,
+            attach_path=controller.attach_path(env.id) if live else None,
             created_at=env.created_at,
         )
 
@@ -169,6 +207,7 @@ def make_app(controller: Controller) -> FastAPI:
             new_env_id=r.new_env.id,
             new_root_snapshot_id=r.new_root_snapshot.id,
             old_leaf_snapshot_id=r.old_leaf_snapshot.id,
+            attach_path=controller.attach_path(r.new_env.id),
             dump_ms=r.dump_ms,
             restore_ms=r.restore_ms,
             post_restore_dump_ms=r.post_restore_dump_ms,
