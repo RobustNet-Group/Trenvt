@@ -1,0 +1,45 @@
+diff --git a/criu/config.c b/criu/config.c
+index 1322a49..2b3fa7b 100644
+--- a/criu/config.c
++++ b/criu/config.c
+@@ -649,6 +649,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd,
+ 		{ "prev-images-dir", required_argument, 0, 1053 },
+ 		{ "ms", no_argument, 0, 1054 },
+ 		BOOL_OPT("track-mem", &opts.track_mem),
++		BOOL_OPT("trust-parent", &opts.trust_parent),
+ 		BOOL_OPT("auto-dedup", &opts.auto_dedup),
+ 		{ "libdir", required_argument, 0, 'L' },
+ 		{ "cpu-cap", optional_argument, 0, 1057 },
+diff --git a/criu/include/cr_options.h b/criu/include/cr_options.h
+index 60cf943..ae5b4ec 100644
+--- a/criu/include/cr_options.h
++++ b/criu/include/cr_options.h
+@@ -155,6 +155,7 @@ struct cr_options {
+ 	char *addr;
+ 	int ps_socket;
+ 	int track_mem;
++	int trust_parent;	/* TreeEnv: skip detect_pid_reuse against parent_ie */
+ 	char *img_parent;
+ 	int auto_dedup;
+ 	unsigned int cpu_cap;
+diff --git a/criu/mem.c b/criu/mem.c
+index c9578ef..a2eb476 100644
+--- a/criu/mem.c
++++ b/criu/mem.c
+@@ -346,6 +346,16 @@ static int detect_pid_reuse(struct pstree_item *item, struct proc_pid_stat *pps,
+ 	unsigned long long tps; /* ticks per second */
+ 	int ret;
+ 
++	/* TreeEnv: caller asserts the parent images belong to this same logical
++	 * task (e.g. they restored from that parent moments ago). The
++	 * start_time comparison below would always fire after a restore
++	 * because the restored task's start_time post-dates the parent dump's
++	 * uptime, even though the task is logically the same one and its
++	 * softdirty bits are correctly zero. Skip the check in that case.
++	 */
++	if (opts.trust_parent)
++		return 0;
++
+ 	/* Check pid reuse using pidfds */
+ 	if (pidfd_store_ready())
+ 		return pidfd_store_check_pid_reuse(item->pid->real);
