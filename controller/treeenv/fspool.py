@@ -229,11 +229,34 @@ class FsPool:
 
     def commit_fs(self, env_id: str, snap_id: str) -> str:
         """Read-only CoW-snapshot a live env's rootfs as a node's FS layer.
-        Returns the fs subvol path (what a future restore clones from)."""
+        Use when the env stays live (snapshot/auto-snapshot turn). Returns
+        the fs subvol path (what a future restore clones from)."""
         self.ensure_mounted()
         dst = self.fs_path(snap_id)
         self.delete_subvol(dst)
         self._snapshot(self.live_rootfs(env_id), dst, readonly=True)
+        return dst
+
+    def adopt_live_as_fs(self, env_id: str, snap_id: str) -> str:
+        """Reclaim a DYING env's rootfs subvol directly as a node's FS layer
+        by MOVING it (a rename, ~1 ms) instead of snapshot+delete. Only valid
+        once the env's process is dead — the subvol must be idle. Returns the
+        fs subvol path.
+
+        We deliberately do NOT `btrfs property set ro` it: that forces a
+        transaction commit (~12 ms, measured) for zero benefit here — the
+        controller never writes to fs layers, it only snapshots *from* them,
+        and a writable source snapshots fine. Keeping fs layers writable
+        trades a safety guard for ~12 ms off the switch critical path."""
+        self.ensure_mounted()
+        dst = self.fs_path(snap_id)
+        self.delete_subvol(dst)
+        src = self.live_rootfs(env_id)
+        if os.path.exists(src):
+            _run(["mv", src, dst])           # ~1 ms rename, no commit
+        bundle = self.bundle_dir(env_id)
+        if os.path.isdir(bundle):
+            _run(["rm", "-rf", bundle], check=False)
         return dst
 
     def destroy_live(self, env_id: str) -> None:

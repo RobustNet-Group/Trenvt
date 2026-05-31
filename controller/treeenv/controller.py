@@ -318,10 +318,6 @@ class Controller:
                 raise ControllerError(f"to_snapshot not found: {to_snapshot}")
             new_env_id = new_id("env")
             new_bundle_path = parent_snap.bundle_path
-            # Clone the incoming branch's writable rootfs from the target
-            # node's captured FS layer (CoW, O(1)); restore --root's into it.
-            _nb, new_bundle_rootfs = self._provision_rootfs(
-                new_env_id, new_bundle_path, from_fs_snap=parent_snap.id)
 
             # Prep paths
             old_parent = self.store.get_snapshot(old_live.leaf_snapshot_id)
@@ -357,15 +353,28 @@ class Controller:
                 prev_image_dir=old_prev,
                 trust_parent=old_trust_parent,
             ))
-            restore_task = asyncio.create_task(asyncio.to_thread(
-                self.mech.criu_restore,
-                image_dir=parent_snap.image_dir,
-                work_dir=new_restore_work,
-                bundle_rootfs=new_bundle_rootfs,
-                pidfile=new_pidfile,
-                lazy_pages=lazy_pages,
-            ))
+
+            # Provision the incoming branch's rootfs (CoW clone of the target
+            # node's FS layer) INSIDE the restore thread, so the btrfs op
+            # overlaps with dump_old instead of serializing on the critical
+            # path. Returns the RestoreResult; stash the rootfs via closure.
+            _hold: dict = {}
+
+            def _provision_and_restore():
+                _nb, rootfs = self._provision_rootfs(
+                    new_env_id, new_bundle_path, from_fs_snap=parent_snap.id)
+                _hold["rootfs"] = rootfs
+                return self.mech.criu_restore(
+                    image_dir=parent_snap.image_dir,
+                    work_dir=new_restore_work,
+                    bundle_rootfs=rootfs,
+                    pidfile=new_pidfile,
+                    lazy_pages=lazy_pages,
+                )
+
+            restore_task = asyncio.create_task(asyncio.to_thread(_provision_and_restore))
             dump_res, restore_res = await asyncio.gather(dump_task, restore_task)
+            new_bundle_rootfs = _hold.get("rootfs", self._bundle_rootfs(new_bundle_path))
             parallel_wall = (time.monotonic() - t_par_start) * 1000
             phases["parallel_dump_restore_ms"] = parallel_wall
 
@@ -376,10 +385,8 @@ class Controller:
             # show as softdirty.
             self.mech.clear_softdirty(restore_res.host_pid)
             phases["clear_softdirty_ms"] = (time.monotonic() - t_csd) * 1000
-
-            # Capture the outgoing env's rootfs as the new leaf's FS layer,
-            # at the same point its process was dumped (still live, pre-kill).
-            self._commit_fs(from_env_id, old_snap_id)
+            # (the outgoing env's FS layer is reclaimed by MOVE after kill,
+            # below — cheaper than a read-only snapshot here.)
 
             # All three DB writes (insert old leaf snap, delete old env
             # row, insert new env row) batched into one fsync. With
@@ -426,7 +433,9 @@ class Controller:
                 self.mech.kill_pid(old_live.host_pid)
             self.live.pop(from_env_id, None)
             if self.fs is not None:
-                self.fs.destroy_live(from_env_id)   # its FS is now in old_snap
+                # The old process is dead → reclaim its rootfs subvol directly
+                # as old_snap's FS layer via a move (O(1)), no snapshot+delete.
+                self.fs.adopt_live_as_fs(from_env_id, old_snap_id)
             phases["kill_old_ms"] = (time.monotonic() - t_kill) * 1000
 
             # Register the new env in-memory. The new env's leaf is the
