@@ -1257,6 +1257,42 @@ M-workers-serve-N≫M-trajectories win, on a real env shape: naive RL infra
 load — every episode; TreeEnv pays it once and CRIU-restores a branch per
 rollout.
 
+## Milestone 24 — async-dump vs warm-cache: where the latency actually is ✓
+
+Q: can the next turn start before the outgoing dump finishes (async dump)?
+Should we keep state in memory and serialize to disk in the background?
+
+**Async dump gives ~nothing — the dump is already hidden (measured).** Dump
+and restore run concurrently in a switch; `parallel_wall ≈ max(dump_old,
+restore_new)`. Since a turn's delta is capped at RSS and restore is also
+RSS-bound, `dump_old ≤ restore_new` essentially always:
+
+| outgoing last turn | dump_old | restore_new | parallel_wall |
+|---|--:|--:|--:|
+| normal (tiny) | 61 | 129 | 150 |
+| write 50 MB | 88 | 135 | 156 |
+| write 150 MB | 142 | 137 | 158 |
+| write ALL 200 MB (full RSS) | 158 | 131 | 158 |
+
+Even rewriting 100% of RSS in one turn, the switch is only +27 ms over the
+restore-only floor; normal turns hide the dump completely. So the next call
+already waits on the *restore*, not the dump — backgrounding the dump saves
+≤27 ms worst-case, 0 normally. Not worth the concurrency complexity.
+
+**The real critical-path cost is `restore_new` (~130 ms, RSS-bound); the
+only way to skip it is to keep the process resident.**
+- Two close calls on the SAME rollout → already zero-disk: env stays live
+  in leader mode, next call via `/mcp` is ~2 ms (no CRIU). `/v1/step` is
+  only for activating a *different* trace.
+- Two close calls on DIFFERENT rollouts → restore is unavoidable unless
+  those envs are kept warm: a **live-env cache of M resident slots**
+  ("M workers serving N≫M rollouts"). Warm hit skips the ~130 ms restore
+  (→ ~2 ms); eviction dumps in the background (the one place async-dump
+  truly helps — eviction doesn't block a waiting call). Trade-off:
+  M·RSS resident memory, payoff gated by tool-call temporal locality
+  (low under strict round-robin over N≫M; high when calls burst). A
+  weighable knob (M), not a free win — left as an opt-in design.
+
 ## Outstanding work
 
 1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
