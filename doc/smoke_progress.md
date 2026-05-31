@@ -1195,8 +1195,32 @@ So `restore ≈ O(RSS)` [dominant, depth-independent] `+ O(depth · 5KB)`
 [the creep]. Cost tracks the live memory footprint, not chain length or
 cumulative delta volume.
 
+**What counts as a "touch" (read vs write), measured.** The delta is driven
+by the kernel soft-dirty bit = set on page *write*, not read. On a base of a
+200 MB flat buffer + a 1 M-entry dict:
+
+| tool-call pattern | delta | restore_ms |
+|---|--:|--:|
+| READ all 200 MB of the flat buffer | **0.9 MB** | 183 |
+| READ the 1 M-entry dict (no mutation) | **92.8 MB** | 188 |
+| WRITE 1 MB | 3.0 MB | 185 |
+| WRITE 150 MB | 150.9 MB | 184 |
+
+- read-heavy over **flat data is free** (reading doesn't dirty);
+- **CPython gotcha**: reading a Python *object* writes its refcount header
+  (`Py_INCREF`/`DECREF`), so iterating a big object graph dirties it even
+  with no logical mutation (92.8 MB). Flat buffers (`bytearray`/`array`/
+  `mmap`/numpy) read without dirtying. → keep heavy read-mostly state in
+  flat buffers, not giant dicts (also why the `_serialize_ns` fix mattered).
+- write-heavy → delta proportional to bytes written, **capped at RSS** (a
+  turn can dirty at most every page it owns → worst case = a full dump).
+- **restore is RSS-bound regardless of delta** — ~185 ms for all four,
+  including the 150 MB-delta turn. A big delta inflates that turn's *dump*
+  and *disk*, never the restore of its node.
+
 **Conclusion:** switch latency = f(base RSS) + f(this turn's delta); it is
-**constant in chain depth** — no runaway. Restore scales with base RSS
+**constant in chain depth** — no runaway. Per-turn dump ∈ [tiny, full-dump];
+restore = O(RSS) always. Restore scales with base RSS
 (125 ms@120 MB, 296 ms@686 MB), fixed per base (the lazy/fork-template
 lever, already documented). The only thing depth grows is on-disk bytes
 (base + N·delta); periodic chain consolidation (a full dump every K turns)
