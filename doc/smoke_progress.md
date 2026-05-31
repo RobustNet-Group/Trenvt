@@ -1177,6 +1177,24 @@ and does NOT accumulate across turns. (A turn that dirties a large fraction
 of RSS can trigger a CRIU full-dump fallback — proportional to that turn's
 change; agent turns touch small working sets, so this doesn't bite.)
 
+**Why it's depth-independent (decoded from the real CRIU images).** Every
+node's `pagemap-*.img` enumerates the *full* address space (~12 248 pages
+in ~300 intervals, a ~5 KB file), flagging each interval `PE_PRESENT`
+(data is in this node's `pages-1.img`) or `PE_PARENT` (data is in an
+ancestor). A delta physically stores ONLY its changed pages — delta1's
+`PE_PRESENT` count (276 pages) equals its `pages-1.img` (1.1 MB) exactly;
+the other 46 MB is 11 972 `PE_PARENT` pointers, not copied data. So:
+- **restore reads each live page exactly once** from whichever image holds
+  its latest `PE_PRESENT` copy → total page-data read = RSS, NOT Σ(deltas).
+  A page overwritten 100× is read once. The accumulated deltas grow *disk*,
+  never the restore read set.
+- the only depth-dependent work is walking ancestor *pagemap indices*
+  (~5 KB each) to resolve `PE_PARENT` ranges → the measured ~0.08 ms/level.
+
+So `restore ≈ O(RSS)` [dominant, depth-independent] `+ O(depth · 5KB)`
+[the creep]. Cost tracks the live memory footprint, not chain length or
+cumulative delta volume.
+
 **Conclusion:** switch latency = f(base RSS) + f(this turn's delta); it is
 **constant in chain depth** — no runaway. Restore scales with base RSS
 (125 ms@120 MB, 296 ms@686 MB), fixed per base (the lazy/fork-template
