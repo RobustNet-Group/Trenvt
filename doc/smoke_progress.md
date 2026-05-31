@@ -1002,6 +1002,52 @@ header word of every touched object. Keep hot paths (and the snapshot
 machinery) from walking large object graphs, or deltas balloon regardless
 of logical change.
 
+### Restore latency: where it comes from, and `--lazy-pages` (measured)
+
+Switch on the heavy base was ~296 ms vs ~60 ms on the 7 MB toy. The
+difference is **eager page population**: `criu restore` copies the base's
+entire RSS (page-cache → the new process's address space) and builds page
+tables before returning. It's not disk-bound — the image is in page cache;
+it's the RAM→RAM copy of the whole address space.
+
+| restore mode | base | time | note |
+|---|--:|--:|---|
+| eager → fully populated | 7 MB | ~60 ms | ~all fixed CRIU fork/mount overhead |
+| eager → fully populated | 371 MB | **183 ms** | overhead + populate ~370 MB |
+| eager → fully populated | 686 MB | ~296 ms | scales ~linearly, ~2–2.8 GB/s |
+| **lazy → resume** | 371 MB | **52 ms** | UFFD-register VMAs, pages fault on demand |
+| lazy → first usable response | 371 MB | **+7 ms** | process is live and answering ~59 ms total |
+
+So **`--lazy-pages` makes restore-to-usable ~independent of base RSS**
+(~52 ms here vs 183 ms eager). For an RL turn that touches a small working
+set, most of the base never faults in during the turn; the lazy-pages
+daemon backfills in the background (and finishes during the seconds of LLM
+generation that follow), so the next dump sees a populated process.
+Caveat: "keep the base image in memory" (tmpfs/page-cache) does NOT help
+the eager copy — the pages are already in RAM; eager restore still copies
+them. The lever is lazy fault-in, not image caching. (`mechanism.py`
+already has lazy plumbing but currently *waits* for full fault-in,
+negating the win — the integration is a resume-and-go mode.)
+
+### Filesystem isolation gate — btrfs subvolume per branch (PASSED)
+
+overlayfs is **blocked in this dev container** (the host `/` is itself
+overlayfs; `overlay`-on-`overlay` upperdir is rejected by the kernel).
+Pivoted to the CRIU-friendlier path (confirmed by both an empirical probe
+and a research sweep of CRIU/overlay issues): **a plain-dir rootfs that
+sits on a btrfs subvolume.** CRIU sees one ordinary root mount (no overlay
+mountinfo parsing, none of the overlay C/R failure modes); CoW comes from
+`btrfs subvolume snapshot` (O(1), shares extents, `btrfs send` for
+migration later). Gate probe (loopback btrfs pool):
+
+- `runc run` on a btrfs-subvolume rootfs ✓
+- `criu dump` rc=0, `criu restore` rc=0, restored process sees its file ✓
+- branch B (fresh `subvolume snapshot` of base) does **not** see branch A's
+  `/root` write ✓ — real per-branch isolation
+
+This is M21's mechanism; integrating per-env subvolumes into the
+controller is the next slice.
+
 ### Verified mechanics (answering open design questions)
 
 - **Incremental = delta from the immediate parent, not from base.** Each
@@ -1025,14 +1071,17 @@ of logical change.
 
 ## Outstanding work
 
-1. **Per-branch filesystem isolation (IN PROGRESS, M21).** The rootfs is
-   shared across branches and not rolled back on restore — only `/tmp`
-   tmpfs is per-instance. Need a per-branch writable layer (overlayfs
-   upper, or btrfs/zfs CoW subvolume) so file-mutating agent tasks are
-   correct and so branches/migration carry their FS delta too.
-2. **`--lazy-pages` to decouple restore latency from base RSS.** Eager
-   restore faults every page → switch on a 686 MB base is ~296 ms. Start a
-   `criu lazy-pages` daemon, restore with `--lazy-pages`, measure.
+1. **Per-branch filesystem isolation (IN PROGRESS, M21).** Mechanism
+   validated: **btrfs subvolume per branch + plain-dir rootfs** (overlayfs
+   is blocked in this container; btrfs probe passed dump/restore +
+   cross-branch isolation). Remaining: integrate a btrfs pool + per-env
+   subvolumes into the controller's create/branch/restore/snapshot, and
+   capture the FS delta into each node so restore brings back its files.
+2. **`--lazy-pages` resume-and-go (MEASURED).** Eager restore scales with
+   base RSS (183 ms @ 371 MB, 296 ms @ 686 MB); lazy resume is ~52 ms,
+   usable +7 ms, ~independent of RSS. `mechanism.py` has the plumbing but
+   waits for full fault-in — change it to resume-and-go (let the daemon
+   backfill during LLM generation) to capture the win on large bases.
 3. **Branch migration across VMs (designed + PoC'd, M20).** Build the
    export/import primitive on top of the proven relocatable chain; pair
    with the FS layer's CoW-delta (e.g. `btrfs send`) for the file side.
