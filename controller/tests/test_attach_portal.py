@@ -68,10 +68,18 @@ def _attach_exec(attach_path: str, command: bytes,
     """Open the attach socket, send winsize + command, return all output
     received within `timeout`. Raises if `expect` not in the output."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.connect(attach_path)
-    except OSError as e:
-        raise RuntimeError(f"could not connect to {attach_path}: {e}") from e
+    # The sentinel binds /tmp/attach.sock a few ms after the env-instance
+    # is created; retry the connect briefly (same pattern the controller's
+    # own _sentinel_call uses) so we don't race socket creation.
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            s.connect(attach_path)
+            break
+        except (FileNotFoundError, ConnectionRefusedError) as e:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"could not connect to {attach_path}: {e}") from e
+            time.sleep(0.02)
     try:
         _send_winsize(s, 24, 80)
         # Drain initial banner (busybox sh prints one).

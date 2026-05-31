@@ -60,7 +60,11 @@ $ scripts/treeenv tree   # snapshot tree with live-leaf markers + KB
 Other modes of access are still available:
 
 - The REST/MCP API at `http://127.0.0.1:8000` — see
-  `controller/treeenv/api.py`.
+  `controller/treeenv/api.py`. For RL rollouts the hot-path verb is
+  **`POST /v1/step`**: one call activates a trace (switch-or-branch) and
+  runs its pending tool, leaving it live with the dump deferred — the
+  group-sampling primitive (parallel generation, time-staggered tool
+  calls multiplexed onto one base image). See `doc/smoke_progress.md` M19.
 - The SkyRL `BaseTextEnv` adapter at `controller/treeenv/skyrl_adapter.py`
   for use as a drop-in env in a SkyRL training loop.
 

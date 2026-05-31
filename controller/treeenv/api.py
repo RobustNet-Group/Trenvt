@@ -66,6 +66,51 @@ class SwitchResponse(BaseModel):
     phases: dict[str, float] = {}     # diagnostic per-phase breakdown
 
 
+class StepBody(BaseModel):
+    """The RL-rollout primitive: 'run trace i's next tool call.'
+
+    One call activates the target trace (dump whoever is live ‖ restore
+    this trace, in parallel) and executes one tool on it, leaving the
+    trace live with its dump DEFERRED (leader mode). This is the hot path
+    of group-sampling RL: G rollouts generate in parallel on the
+    inference server, but their tool calls land at different wall-clock
+    times, so a single base image is time-multiplexed across branches —
+    one /v1/step per tool call instead of a /v1/switch + /mcp round-trip
+    pair.
+
+    - to_snapshot: the trace's current leaf (where to resume it).
+    - tool: {"name": ..., "arguments": {...}}.
+    - from_env_id: the currently-live env to dump (None on the trace's
+      first activation from the shared base — then we branch instead).
+    - auto_snapshot: leave False for RL (defer the dump to the next
+      switch-away, where it overlaps the next restore).
+    """
+    to_snapshot: str
+    tool: dict[str, Any]
+    from_env_id: str | None = None
+    auto_snapshot: bool = False
+    lazy_pages: bool = False
+
+
+class StepResponse(BaseModel):
+    env_id: str                              # the now-live trace's env
+    leaf_snapshot_id: str                    # this trace's leaf after the step
+    freed_leaf_snapshot_id: str | None       # the PREVIOUS trace's newly-persisted
+                                             # leaf (the trainer records this as
+                                             # that trace's resume point); None on
+                                             # a cold/first activation
+    result: dict[str, Any]                   # the tool result (shape per tool)
+    attach_path: str
+    exec_ms: float
+    switch_ms: float | None = None           # parallel dump‖restore wall (warm path)
+    restore_ms: float | None = None
+    dump_ms: float | None = None
+    # NOTE: the full sub-step breakdown of the switch is recorded to the
+    # controller log on every switch (see Controller.switch_env), not carried
+    # on this hot-path response. /v1/switch still returns it as `phases` for
+    # deliberate diagnostics.
+
+
 class EnvInstanceView(BaseModel):
     env_id: str
     bundle_path: str
@@ -213,6 +258,85 @@ def make_app(controller: Controller) -> FastAPI:
             post_restore_dump_ms=r.post_restore_dump_ms,
             parallel_wall_ms=r.parallel_wall_ms,
             phases=controller._switch_phase_ms,
+        )
+
+    @app.post("/v1/step", response_model=StepResponse)
+    async def step(body: StepBody) -> StepResponse:
+        """Activate a trace (switch-or-branch) and run one tool on it, in
+        one call. The RL rollout hot path — see StepBody."""
+        switch_ms = restore_ms = dump_ms = None
+        freed_leaf: str | None = None
+
+        # Phase 1 — make the target trace live. A non-empty from_env_id that
+        # isn't actually live is a caller error (stale handle / wrong id) —
+        # 400 it loudly, exactly like /v1/switch, rather than silently
+        # branching a fresh env and losing the freed-leaf signal.
+        if body.from_env_id and not controller.live.get(body.from_env_id):
+            raise HTTPException(400, f"from_env not live: {body.from_env_id}")
+        if body.from_env_id:
+            # Warm: dump the currently-live trace ‖ restore this one.
+            try:
+                sw = await controller.switch_env(
+                    from_env_id=body.from_env_id,
+                    to_snapshot=body.to_snapshot,
+                    lazy_pages=body.lazy_pages,
+                )
+            except ControllerError as e:
+                raise HTTPException(400, str(e))
+            env_id = sw.new_env.id
+            freed_leaf = sw.old_leaf_snapshot.id
+            switch_ms, restore_ms, dump_ms = (
+                sw.parallel_wall_ms, sw.restore_ms, sw.dump_ms)
+        else:
+            # Cold: first activation of this trace from its snapshot.
+            try:
+                cr = await controller.create_env(
+                    bundle_path="", from_snapshot=body.to_snapshot,
+                    lazy_pages=body.lazy_pages,
+                )
+            except ControllerError as e:
+                raise HTTPException(404, str(e))
+            env_id = cr.env.id
+            restore_ms, dump_ms = cr.restore_ms, cr.checkpoint_ms
+
+        # Phase 2 — execute one tool (leader mode by default → dump deferred).
+        name = body.tool.get("name")
+        if not name:
+            raise HTTPException(422, "tool.name is required")
+        args = dict(body.tool.get("arguments") or {})
+        try:
+            if name == "exec_shell":
+                t = await controller.exec_shell(
+                    env_id, args["command"], args.get("timeout", 30.0),
+                    auto_snapshot=body.auto_snapshot)
+                result: dict[str, Any] = {"stdout": t.stdout, "stderr": t.stderr,
+                                          "exit_code": t.exit_code}
+            elif name == "exec_python":
+                t = await controller.exec_python(
+                    env_id, args["code"], args.get("timeout", 30.0),
+                    auto_snapshot=body.auto_snapshot)
+                result = {"stdout": t.stdout, "stderr": t.stderr,
+                          "error": t.error, "vars": t.vars}
+            else:
+                timeout = args.pop("timeout", 30.0)
+                t = await controller.call_user_tool(
+                    env_id, name, args, timeout=timeout,
+                    auto_snapshot=body.auto_snapshot)
+                result = {"result": t.tool_result, "stdout": t.stdout,
+                          "stderr": t.stderr, "error": t.error}
+        except KeyError as e:
+            raise HTTPException(422, f"missing tool argument: {e}")
+        except ControllerError as e:
+            raise HTTPException(400, str(e))
+
+        return StepResponse(
+            env_id=env_id,
+            leaf_snapshot_id=t.snapshot_id,
+            freed_leaf_snapshot_id=freed_leaf,
+            result=result,
+            attach_path=controller.attach_path(env_id),
+            exec_ms=t.exec_ms,
+            switch_ms=switch_ms, restore_ms=restore_ms, dump_ms=dump_ms,
         )
 
     # ============ TreeEnv extensions ============

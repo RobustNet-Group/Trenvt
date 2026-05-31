@@ -882,6 +882,77 @@ Bench unchanged after the refactor — `eval_aenv_multi K=8 T=4`:
 shell **4.41×** speedup / **4.29×** disk, python **3.23×** / **4.76×**.
 All 16 leaf snapshots verified. No regressions in the hot path.
 
+## Milestone 19 — `/v1/step`: the RL-rollout primitive + switch sub-step profiling ✓
+
+### Why this exists
+
+The access pattern TreeEnv actually serves: group-sampling RL (GRPO/RLOO)
+samples G traces for one task. The **LLM generation** of all G is what's
+parallel (batched on the inference server); each trace only needs the
+*env* at the instants it emits a tool call, and those instants are
+**staggered in wall-clock**. So the env's required throughput is the
+aggregate tool-call rate, not G live containers — one base image,
+time-multiplexed across branches via dump‖restore, serves the whole
+group at G× the memory. *Exactly one env is resident at a time* is the
+design, not a limitation.
+
+The per-tool-call hot path used to be two round-trips (`/v1/switch` then
+`/mcp tools/call`). `POST /v1/step` collapses it to one: it activates a
+trace and runs its pending tool in a single call.
+
+### `POST /v1/step`
+
+Request `{to_snapshot, tool:{name,arguments}, from_env_id?, auto_snapshot=False, lazy_pages?}`:
+1. **Activate the trace.** If `from_env_id` is a live env → `switch_env`
+   (dump it ‖ restore `to_snapshot`); if absent → cold branch
+   (`create_env(from_snapshot=…)`). A *stale* non-empty `from_env_id`
+   now 400s, matching `/v1/switch` (was a silent cold-branch — caught in
+   adversarial review).
+2. **Run one tool** in leader mode (`auto_snapshot=False` default → the
+   trace's dump is deferred to its next switch-away, overlapping the next
+   restore).
+
+Response carries `env_id`, this trace's `leaf_snapshot_id`,
+`freed_leaf_snapshot_id` (the *previous* trace's newly-persisted resume
+point — the trainer records this), the tool `result`, and timings. The
+trainer's whole per-tool-call bookkeeping becomes: `leaves[prev] =
+freed_leaf` on each step.
+
+Verified by `controller/tests/test_step_rollout.py`: 3 traces (A,B,C)
+interleaved `A B C A B C A B A` (4/3/2 turns) over a single base image,
+each keeping a private counter in its Python interpreter. All three final
+leaves restore to the correct isolated state (`A:4 B:3 C:2`) — proving
+the branches never cross-contaminate across switches.
+
+### Switch sub-step breakdown (the optimization map)
+
+`Controller.switch_env` now logs the per-switch sub-step breakdown to the
+server log on **every** switch (so it's recorded for offline analysis
+regardless of endpoint; `/v1/switch` also still returns it as `phases`).
+Mean over 8 interleaved switches (K=3 rollout):
+
+| sub-step | mean (ms) | share |
+|---|---:|---:|
+| lock_acquire | 0.00 | ~0% |
+| prep (resolve snaps/paths) | 0.13 | 0.2% |
+| **parallel_dump_restore** | **58.8** | **99.2%** |
+| clear_softdirty | 0.12 | 0.2% |
+| sqlite_batched (3 rows, 1 commit) | 0.09 | 0.2% |
+| kill_old | 0.01 | ~0% |
+| **total in-lock** | **59.2** | |
+
+Conclusion for future work: **the entire switch cost is CRIU dump‖restore;
+all controller-side plumbing combined is <0.4 ms.** And wall ≈
+max(dump≈58, restore≈55) — the parallelism already works. The only
+remaining levers are CRIU-side latency (lazy-pages restore, smaller
+RSS/images, page-server/warm cache), and they must cut dump *and* restore
+together — shaving one alone just makes the other the new ceiling.
+`/v1/step` round-trip mean ≈ 67 ms (switch ≈ 59 + exec ≈ 1 + HTTP),
+hidden behind seconds of LLM generation.
+
+No regression: `eval_aenv_multi` (shell, K=3 T=2) still PASS 3/3, and the
+rollout test drives `switch_env` 8× per run with correct isolation.
+
 ## Outstanding work
 
 1. **Btrfs subvolume per snapshot** — filesystem-side state isolation.

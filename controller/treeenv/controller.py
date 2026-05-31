@@ -11,6 +11,7 @@ It is unaware of HTTP. The FastAPI layer in api.py is a thin translation.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from dataclasses import dataclass, field
@@ -24,6 +25,8 @@ from .mechanism import (
     RestoreResult,
 )
 from .store import EnvInstance, Snapshot, Store, _now_iso, new_id
+
+log = logging.getLogger("treeenv.controller")
 
 
 @dataclass
@@ -382,6 +385,15 @@ class Controller:
             self._publish_attach(new_env_id, restore_res.host_pid)
             phases["total_inside_lock_ms"] = (time.monotonic() - t_enter) * 1000
             self._switch_phase_ms = phases
+            # Always record the per-switch sub-step breakdown to the server
+            # log so switch latency can be analyzed/optimized offline,
+            # regardless of which endpoint (/v1/switch, /v1/step) drove it.
+            log.info(
+                "switch %s->%s dump=%.1f restore=%.1f wall=%.1f phases=%s",
+                from_env_id, new_env_id, dump_res.duration_ms,
+                restore_res.duration_ms, parallel_wall,
+                {k: round(v, 2) for k, v in phases.items()},
+            )
 
             return SwitchResult(
                 new_env=new_env, new_root_snapshot=parent_snap,
