@@ -1018,16 +1018,62 @@ it's the RAM→RAM copy of the whole address space.
 | **lazy → resume** | 371 MB | **52 ms** | UFFD-register VMAs, pages fault on demand |
 | lazy → first usable response | 371 MB | **+7 ms** | process is live and answering ~59 ms total |
 
-So **`--lazy-pages` makes restore-to-usable ~independent of base RSS**
-(~52 ms here vs 183 ms eager). For an RL turn that touches a small working
-set, most of the base never faults in during the turn; the lazy-pages
-daemon backfills in the background (and finishes during the seconds of LLM
-generation that follow), so the next dump sees a populated process.
-Caveat: "keep the base image in memory" (tmpfs/page-cache) does NOT help
-the eager copy — the pages are already in RAM; eager restore still copies
-them. The lever is lazy fault-in, not image caching. (`mechanism.py`
-already has lazy plumbing but currently *waits* for full fault-in,
-negating the win — the integration is a resume-and-go mode.)
+So `--lazy-pages` makes restore-to-resume ~independent of base RSS
+(~52 ms vs 183 ms eager). BUT — measured gate (`/tmp/lazy_incr.py`) — it
+is **NOT usable for the re-checkpoint loop**: UFFD background fill-in marks
+faulted pages **soft-dirty**, so the first incremental dump after a lazy
+restore re-dumps ~the whole base (no-op turn → **286.8 MB delta**, vs
+1.5 MB on the eager path). Lazy resume is fast but it poisons the next
+delta. Verified negative result; do not use lazy for switch/branch.
+
+**Where lazy-pages IS a win: restore-then-discard.** Terminal restores
+that never re-checkpoint — `verify_leaves` (restore→check→delete), a
+sample's final turn, read-only `attach` inspection — pay ~52 ms resume
+instead of ~300 ms eager with no downside. That's the only place to wire
+it. Caveat on "keep the base image in memory": the image is already in
+page cache (RAM); eager restore still must COPY those pages into the new
+process's address space (~2.3 GB/s) — caching doesn't remove the copy.
+The only ways to avoid the copy are CoW sharing: lazy fault-in (poisons
+deltas, above) or **fork from a live template** (near-instant CoW, but
+only applies to branching from a resident base, not resuming an arbitrary
+node).
+
+### Restore-latency optimization roadmap (web research, sourced)
+
+Asked "can we beat the ~296 ms eager restore / push to the hardware limit?"
+Two research sweeps (CRIU internals + prior art) converged:
+
+- **Eager ~296 ms is near the stock-CRIU floor.** Restore copies pages
+  (no MAP_PRIVATE-of-image mode), anon restore is single-threaded in
+  mainline (only GPU restore is parallel), and images are already warm in
+  page cache — so it's a RAM→RAM copy bound, not I/O.
+- **Lazy + incremental cannot coexist on stock CRIU** (we measured it; the
+  cause is fundamental): `UFFDIO_COPY` writes each faulted page →
+  soft-dirty → next dump is full. No flag suppresses it. The real fix is
+  switching dirty-tracking from soft-dirty to **uffd-wp / `PAGEMAP_SCAN`**
+  (CRIU issue #2604) — not in 4.0, needs a patch.
+- **`criu-image-streamer`** (Two Sigma): pipes + `splice()` + sharded
+  parallelism; big win only when images aren't page-cache-warm — marginal
+  for our local warm case.
+- **The real lever for branch-from-base: fork-from-warm-template (COW).**
+  Catalyzer `sfork` (<1 ms) and especially **TClone** (MLSys/WukLab:
+  extended CRIU + kernel cross-container COW — a branch is "runnable purely
+  by COW sharing, without copying a single page on the critical path";
+  3.7 s vs CRIU 12.8 s/branch on a 9 GB workload). Stock CRIU only does
+  COW *within* one restored tree, not across isolated branches, so this
+  needs a CRIU+kernel patch — documented as the path, not a quick win.
+- **REAP/FaaSnap working-set record-and-async-prefetch** beats both eager
+  and naive-lazy for restore-then-discard, but the soft-dirty issue still
+  blocks it for the re-checkpoint loop.
+
+Prior art: **"Fork, Explore, Commit"** (arXiv 2602.08199) is essentially
+TreeEnv (CRIU + COW-FS branch/explore/commit for agents); BranchFS does
+sub-350 µs branch creation. Mainstream RL infra (verl AgentLoop, AReaL,
+SkyRL) still cold-resets a container per episode — the wedge TreeEnv
+exploits is unoccupied. **Practical takeaways adopted:** keep lazy only
+for restore-then-discard (verify/terminal/attach); per-branch FS via CoW
+(below); fork-template + uffd-wp dirty tracking are the documented next
+latency levers (patch-level work).
 
 ### Filesystem isolation gate — btrfs subvolume per branch (PASSED)
 
