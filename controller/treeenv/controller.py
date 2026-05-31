@@ -24,6 +24,7 @@ from .mechanism import (
     MechanismError,
     RestoreResult,
 )
+from .fspool import FsPool
 from .store import EnvInstance, Snapshot, Store, _now_iso, new_id
 
 log = logging.getLogger("treeenv.controller")
@@ -99,6 +100,8 @@ class Controller:
         db_path: str = "/var/lib/treeenv/treeenv.db",
         sockets_dir: str = "/var/lib/treeenv/sockets",
         mechanism: Mechanism | None = None,
+        fs_isolation: bool = True,
+        fs_pool: FsPool | None = None,
     ) -> None:
         self.nodes_dir = nodes_dir
         self.sockets_dir = sockets_dir
@@ -108,6 +111,48 @@ class Controller:
         self.mech = mechanism or Mechanism()
         self.live: dict[str, LiveEnv] = {}
         self.lock = asyncio.Lock()
+        # Per-branch filesystem isolation via a btrfs subvolume pool. Each
+        # env gets its own writable rootfs (CoW-snapshotted from a shared
+        # base); each node's rootfs is captured read-only alongside its CRIU
+        # dump so a restore brings back the node's files. Falls back to the
+        # shared bundle rootfs (no isolation) if a pool can't be mounted —
+        # so non-btrfs hosts still work.
+        self.fs: FsPool | None = None
+        if fs_isolation:
+            pool = fs_pool or FsPool()
+            if pool.available():
+                self.fs = pool
+                log.info("fs isolation ON (btrfs pool at %s)", pool.mount_dir)
+            else:
+                log.warning("fs isolation requested but no btrfs pool available "
+                            "— falling back to shared rootfs (no isolation)")
+
+    # ---------------- filesystem layer (per-branch CoW) ----------------
+
+    @staticmethod
+    def _fs_key(bundle_path: str) -> str:
+        return bundle_path.strip("/").replace("/", "_") or "default"
+
+    def _provision_rootfs(
+        self, env_id: str, bundle_path: str, from_fs_snap: str | None,
+    ) -> tuple[str, str]:
+        """Return (runc_bundle_path, rootfs_path) for an env. With FS
+        isolation, clone a per-env writable subvol (from the bundle's base,
+        or from a node's captured FS layer `from_fs_snap`) and return its
+        bundle dir. Without it, use the shared bundle rootfs as before."""
+        if self.fs is None:
+            return bundle_path, self._bundle_rootfs(bundle_path)
+        src = (self.fs.fs_path(from_fs_snap) if from_fs_snap
+               else self.fs.ensure_base(self._fs_key(bundle_path),
+                                        self._bundle_rootfs(bundle_path)))
+        config = os.path.join(bundle_path, "config.json")
+        bundle = self.fs.provision_live(src, env_id, config)
+        return bundle, self.fs.live_rootfs(env_id)
+
+    def _commit_fs(self, env_id: str, snap_id: str) -> None:
+        """Capture a live env's rootfs as a node's read-only FS layer."""
+        if self.fs is not None:
+            self.fs.commit_fs(env_id, snap_id)
 
     def attach_path(self, env_id: str) -> str:
         """Stable host-side path for the env's PTY attach socket. The path
@@ -158,7 +203,9 @@ class Controller:
                 # --- fresh root: runc run, then dump ---
                 runc_id = f"ctn-{env_id}"
                 pidfile = f"/tmp/{runc_id}.pid"
-                host_pid = self.mech.runc_run_detached(runc_id, bundle_path, pidfile)
+                run_bundle, run_rootfs = self._provision_rootfs(
+                    env_id, bundle_path, from_fs_snap=None)
+                host_pid = self.mech.runc_run_detached(runc_id, run_bundle, pidfile)
                 snap = await self._dump(
                     env_id, host_pid, parent_snap=None, kind="root",
                     bundle_path=bundle_path,
@@ -168,7 +215,7 @@ class Controller:
                     host_pid=host_pid,
                     leaf_snapshot_id=snap.id,
                     runc_id=runc_id,
-                    bundle_rootfs=self._bundle_rootfs(bundle_path),
+                    bundle_rootfs=run_rootfs,
                 )
                 self._publish_attach(env_id, host_pid)
                 env = EnvInstance(
@@ -186,11 +233,14 @@ class Controller:
                 if parent is None:
                     raise ControllerError(f"snapshot not found: {from_snapshot}")
                 bundle_path = parent.bundle_path
-                bundle_rootfs = self._bundle_rootfs(bundle_path)
                 pidfile = f"/tmp/{env_id}-restore.pid"
                 _image, work = self._node_dir(parent.id)
                 # Use a per-restore work dir so concurrent siblings don't collide.
                 restore_work = f"{work}-restore-{env_id}"
+                # Clone this branch's writable rootfs from the parent node's
+                # captured FS layer (or shared bundle rootfs if FS off).
+                _run_bundle, bundle_rootfs = self._provision_rootfs(
+                    env_id, bundle_path, from_fs_snap=parent.id)
                 restore = self.mech.criu_restore(
                     image_dir=parent.image_dir,
                     work_dir=restore_work,
@@ -268,7 +318,10 @@ class Controller:
                 raise ControllerError(f"to_snapshot not found: {to_snapshot}")
             new_env_id = new_id("env")
             new_bundle_path = parent_snap.bundle_path
-            new_bundle_rootfs = self._bundle_rootfs(new_bundle_path)
+            # Clone the incoming branch's writable rootfs from the target
+            # node's captured FS layer (CoW, O(1)); restore --root's into it.
+            _nb, new_bundle_rootfs = self._provision_rootfs(
+                new_env_id, new_bundle_path, from_fs_snap=parent_snap.id)
 
             # Prep paths
             old_parent = self.store.get_snapshot(old_live.leaf_snapshot_id)
@@ -324,6 +377,10 @@ class Controller:
             self.mech.clear_softdirty(restore_res.host_pid)
             phases["clear_softdirty_ms"] = (time.monotonic() - t_csd) * 1000
 
+            # Capture the outgoing env's rootfs as the new leaf's FS layer,
+            # at the same point its process was dumped (still live, pre-kill).
+            self._commit_fs(from_env_id, old_snap_id)
+
             # All three DB writes (insert old leaf snap, delete old env
             # row, insert new env row) batched into one fsync. With
             # WAL+NORMAL that's ~3 ms total instead of ~45 ms over three
@@ -368,6 +425,8 @@ class Controller:
             else:
                 self.mech.kill_pid(old_live.host_pid)
             self.live.pop(from_env_id, None)
+            if self.fs is not None:
+                self.fs.destroy_live(from_env_id)   # its FS is now in old_snap
             phases["kill_old_ms"] = (time.monotonic() - t_kill) * 1000
 
             # Register the new env in-memory. The new env's leaf is the
@@ -414,6 +473,8 @@ class Controller:
             else:
                 self.mech.kill_pid(live.host_pid)
             self._unpublish_attach(env_id)
+            if self.fs is not None:
+                self.fs.destroy_live(env_id)
             self.store.delete_env(env_id)
 
     def get_env(self, env_id: str) -> EnvInstance | None:
@@ -618,6 +679,9 @@ class Controller:
             created_at=_now_iso(),
         )
         self.store.insert_snapshot(snap)
+        # Capture this env's rootfs read-only as the node's FS layer, so a
+        # future restore of this snapshot brings back its exact files.
+        self._commit_fs(env_id, snap_id)
         return snap
 
     # ---------------- tree inspection / GC ----------------
@@ -659,3 +723,5 @@ class Controller:
                 shutil.rmtree(os.path.dirname(snap.image_dir), ignore_errors=True)
             except Exception:
                 pass
+            if self.fs is not None:
+                self.fs.drop_fs(snap_id)   # the node's captured FS layer
