@@ -1157,6 +1157,35 @@ residual ~29 ms over pure CRIU (59 ms) is the provision snapshot commit +
 dump/restore/snapshot I/O contention on the loopback-over-overlay image —
 an environment artifact (btrfs commits are far cheaper on a real disk).
 
+## Milestone 22 — chain-depth & delta-size scaling (no runaway) ✓
+
+Worry: does switch get "slower and slower" as the incremental chain deepens
+(depth 100+) or as per-turn deltas grow? Measured (`/tmp/depth_scaling.py`,
+120 MB base):
+
+**Depth 1 → 120:**
+- per-turn **dump**: flat ~70 ms / ~1.6 MB at every depth (softdirty is vs
+  the one immediate parent → depth-independent).
+- **restore**: essentially flat — 122 ms @ depth 1, 132 ms @ depth 120
+  (~0.08 ms/level chain-walk creep). CRIU reads the pagemap index, not all
+  ancestor images linearly.
+
+**Delta-size sweep (1→128 MB touched in one turn):** restore is flat
+~130 ms regardless of delta (it's **RSS-bound, not delta-bound**). dump
+grows only with *that turn's* delta (1 MB→61 ms, 16 MB→73 ms, 64 MB→150 ms)
+and does NOT accumulate across turns. (A turn that dirties a large fraction
+of RSS can trigger a CRIU full-dump fallback — proportional to that turn's
+change; agent turns touch small working sets, so this doesn't bite.)
+
+**Conclusion:** switch latency = f(base RSS) + f(this turn's delta); it is
+**constant in chain depth** — no runaway. Restore scales with base RSS
+(125 ms@120 MB, 296 ms@686 MB), fixed per base (the lazy/fork-template
+lever, already documented). The only thing depth grows is on-disk bytes
+(base + N·delta); periodic chain consolidation (a full dump every K turns)
+would bound disk for very long (hundreds-of-turns) trajectories — not
+needed for latency, available if disk matters. At extreme depth (1000+)
+the ~0.08 ms/level creep would motivate the same re-base.
+
 ## Outstanding work
 
 1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
