@@ -953,17 +953,94 @@ hidden behind seconds of LLM generation.
 No regression: `eval_aenv_multi` (shell, K=3 T=2) still PASS 3/3, and the
 rollout test drives `switch_env` 8× per run with correct isolation.
 
+## Milestone 20 — heavy-base scaling, the refcount-dirtying bug, and verified mechanics ✓
+
+Pushed the base from a 7 MB toy to a realistic one (slow multi-second
+init + large resident heap) and measured the whole picture. Several
+findings, one of them a real bug we fixed.
+
+### Heavy base numbers (init 4.2 s, RSS ~697 MB, full image 686 MB)
+
+| operation | value | note |
+|---|--:|---|
+| cold init (what a restart recomputes) | **4220 ms** | build 2.5M-entry index + CPU warmup + 256 MB blob |
+| full base dump | 381 ms | 686 MB image |
+| restore-from-base (mean of 3) | **309 ms** | state verified intact |
+| **cold re-init vs restore** | **14× faster to resume** | the multiplexing win, at scale |
+| switch (dump‖restore) on heavy base | 296 ms | restore-dominated — scales with RSS (must page in 686 MB) |
+| **per-turn delta** | **1.5 MB = 0.2% of base** | after the fix below |
+
+So for a 686 MB base, G samples × T turns costs `686 MB + G·T·1.5 MB`
+on disk, vs `G·T·686 MB` for full dumps. Switch latency now scales with
+base RSS (eager restore faults every page) — `--lazy-pages` is the lever
+to decouple restore latency from RSS for large bases (still unexercised).
+
+### BUG FOUND + FIXED: `_serialize_ns` was dirtying the whole object heap
+
+Symptom: a *no-op* turn on a base with a 1.2M-entry dict re-dumped
+**174 MB (80% of base)** — the incremental advantage collapsed. Isolation
+test (flat vs fragmented base, no-op delta):
+
+| base | full | no-op delta (before) | (after fix) |
+|---|--:|--:|--:|
+| 256 MB flat `bytearray` | 262 MB | 0.8 MB (0.3%) | 0.8 MB |
+| 64 × 4 MB chunk list | 262 MB | 1.0 MB (0.4%) | 0.9 MB |
+| **1.2M-entry dict** | 219 MB | **174 MB (80%)** | **0.8 MB (0.4%)** |
+
+Root cause (in our sentinel, *not* CRIU): after every `exec_python`,
+`_serialize_ns` called `repr()` on every namespace variable. `repr()` of
+a big **buffer** reads raw bytes (no writes). But `repr()` of a big
+**container** does `Py_INCREF/DECREF` on every element → writes the
+`ob_refcnt` word of every contained object → dirties ~the whole object
+heap → CRIU soft-dirty re-dumps all of it. Fixed in `bundle/sentinel.py`:
+strings are sliced before repr; containers with `len > 256` are summarized
+(`<dict len=N>`) instead of walked. Dict no-op delta: **174 MB → 0.8 MB**.
+
+General principle this exposes: incremental CRIU deltas are proportional
+to *pages written*, and in CPython **reading-by-refcount writes** the
+header word of every touched object. Keep hot paths (and the snapshot
+machinery) from walking large object graphs, or deltas balloon regardless
+of logical change.
+
+### Verified mechanics (answering open design questions)
+
+- **Incremental = delta from the immediate parent, not from base.** Each
+  node stores only pages dirtied since its parent dump (`--prev-images-dir`
+  + soft-dirty); per-turn deltas are ~constant, not growing.
+- **Restoration is ONE `criu restore` call** that walks the parent chain
+  via **relative** `parent` symlinks. Latency is **flat with chain depth**
+  (depth 1/4/8 → 59/55/55 ms on the toy). Requires the whole ancestor
+  chain on disk (the `delete_snapshot` guard already protects ancestors).
+- **Filesystem is NOT isolated or versioned (yet).** CRIU snapshots the
+  *process*, not the rootfs. Measured: branch Y reads a file branch X
+  wrote to `/root` (shared on-disk bundle rootfs); only `/tmp` (per-
+  container tmpfs) is isolated. This is the next milestone (M21).
+- **Branch migration is feasible — PoC passed.** Because parent links are
+  relative, a node's image chain is *relocatable*: copied a sample's chain
+  to a different directory (standing in for another VM's disk) and CRIU-
+  restored from the copy → state intact, 51 ms. A 1.5 MB delta transfers
+  in ~1 ms (10 GbE) / ~12 ms (1 GbE). The base must be resident on the
+  target; the FS is the real gating factor for migration, not the memory
+  image. Requires identical kernel/CRIU/bundle on both VMs.
+
 ## Outstanding work
 
-1. **Btrfs subvolume per snapshot** — filesystem-side state isolation.
-   Currently the bundle rootfs is shared across all envs, so writes to
-   `/work` (or any rootfs path that isn't a private tmpfs mount) are
-   visible to all branches. Workaround in benchmarks is per-sample
-   subdirs; real RL tasks (SWE-bench-style file edits) would need
-   per-env writable layers (overlayfs or btrfs CoW).
-2. **Upstream `--trust-parent`** to criu-dev.
-2. **runc state recreation.** A direct-CRIU restore doesn't repopulate `/run/runc/<id>/state.json`, so the orchestrator/worker can't use `runc exec`/`delete` on restored containers. Need to either (a) snapshot `state.json` alongside each CRIU dump and rewrite it on restore, or (b) implement our own minimal runc-state shim.
-3. **`--lazy-pages` not exercised yet.** Smoke used eager restore. Next iteration: start `criu lazy-pages --address sock` daemon, restore with `--lazy-pages`, measure restore latency vs eager.
-4. **No btrfs yet.** All "nodes" share a single rootfs; filesystem state isn't per-node. Next: create btrfs loopback at `/var/lib/treeenv/subvols`, snapshot per turn, snapshot N0's rootfs as the root subvolume.
-5. **No tmpfs warm cache yet.** Mount `/mnt/treeenv-warm` (already created) as tmpfs and rsync the root node's CRIU image there at "VM boot" — measure restore latency improvement.
-6. **Orchestrator + worker-agent scaffolding** still to build (Python + FastAPI + SQLite per project memory).
+1. **Per-branch filesystem isolation (IN PROGRESS, M21).** The rootfs is
+   shared across branches and not rolled back on restore — only `/tmp`
+   tmpfs is per-instance. Need a per-branch writable layer (overlayfs
+   upper, or btrfs/zfs CoW subvolume) so file-mutating agent tasks are
+   correct and so branches/migration carry their FS delta too.
+2. **`--lazy-pages` to decouple restore latency from base RSS.** Eager
+   restore faults every page → switch on a 686 MB base is ~296 ms. Start a
+   `criu lazy-pages` daemon, restore with `--lazy-pages`, measure.
+3. **Branch migration across VMs (designed + PoC'd, M20).** Build the
+   export/import primitive on top of the proven relocatable chain; pair
+   with the FS layer's CoW-delta (e.g. `btrfs send`) for the file side.
+4. **runc state recreation.** A direct-CRIU restore doesn't repopulate
+   `/run/runc/<id>/state.json`, so `runc exec`/`delete` don't work on
+   restored containers (we use `nsenter`/`os.kill` instead). Snapshot
+   `state.json` alongside the dump and rewrite on restore, or keep the
+   nsenter path.
+5. **Upstream `--trust-parent`** to criu-dev.
+6. **Orchestrator + multi-worker scaffolding** — the M-VM scheduler that
+   places a sample's next turn on any free worker (depends on #1+#3).

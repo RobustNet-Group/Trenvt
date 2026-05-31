@@ -153,13 +153,37 @@ def _load_user_env() -> str | None:
 MAX_REPR = 1024
 
 
+# Containers larger than this are summarized, never repr()'d — see below.
+MAX_CONTAINER = 256
+
+
 def _serialize_ns(ns: dict) -> dict:
     visible: dict[str, str] = {}
     for k, v in ns.items():
         if k.startswith("__") or type(v).__name__ == "module":
             continue
+        # Raw buffers: repr() would read megabytes; just summarize.
         if isinstance(v, (bytes, bytearray, memoryview)):
             visible[k] = f"<{type(v).__name__} len={len(v)}>"
+            continue
+        # Strings: slice BEFORE repr so we never build a huge repr string.
+        if isinstance(v, str):
+            head = repr(v[:MAX_REPR])
+            visible[k] = head if len(v) <= MAX_REPR else head + f" …(str len {len(v)})"
+            continue
+        # Large containers: summarize WITHOUT repr(). repr() of a big
+        # container walks every element doing Py_INCREF/DECREF, which WRITES
+        # the ob_refcnt word of every contained object — dirtying ~the whole
+        # object heap. CRIU's soft-dirty tracking then re-dumps all of it,
+        # turning a no-op turn into a near-full dump (measured: a 1.2M-entry
+        # dict re-dumped 174 MB / 80% of base on a no-op). Summarizing keeps
+        # per-turn CRIU deltas proportional to what actually changed.
+        try:
+            n = len(v)
+        except TypeError:
+            n = None
+        if n is not None and n > MAX_CONTAINER:
+            visible[k] = f"<{type(v).__name__} len={n}>"
             continue
         try:
             r = repr(v)
