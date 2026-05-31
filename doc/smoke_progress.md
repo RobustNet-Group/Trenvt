@@ -1115,19 +1115,61 @@ controller is the next slice.
   target; the FS is the real gating factor for migration, not the memory
   image. Requires identical kernel/CRIU/bundle on both VMs.
 
+## Milestone 21 — per-branch filesystem isolation, integrated + optimized ✓
+
+Closed the M18-outstanding #1 gap (CRIU snapshots the process, not the
+rootfs). `controller/treeenv/fspool.py` (`FsPool`) backs each env with its
+own writable rootfs as a **btrfs subvolume** CoW-snapshotted from a shared
+base; each node's rootfs is captured as a read-only FS layer
+(`fs/<snap_id>`) alongside its CRIU dump, so restoring a snapshot brings
+back that node's exact files. Wired into the controller (default ON, with
+graceful fallback to the shared rootfs if no btrfs pool is available).
+
+Why btrfs and not overlayfs: this dev host's `/` is itself overlayfs and
+the kernel rejects overlay-on-overlay; a btrfs *subvolume* is a plain dir
+to CRIU (no overlay mountinfo parsing — none of the overlay C/R failure
+modes). Validated against the research caveat that CRIU "doesn't support
+btrfs" — our probe + tests pass dump/restore on a subvol rootfs for our
+config.
+
+Verified — `test_fspool.py` (module) and `test_fs_isolation_api.py`
+(through the API), both PASS:
+- a sibling branch does NOT see another branch's `/etc` write;
+- restoring a snapshot brings back that node's file;
+- a restored branch's mutation does not leak into the snapshot's lineage
+  (CoW). No regression: `eval_aenv_multi` PASS both tasks; step-rollout +
+  attach-portal PASS.
+
+### Environment quirks solved (so it actually runs here)
+- **Loop exhaustion:** container has `max_loop=8` while the host holds
+  loop0..28 (snapd), so `losetup --find` (auto-create) ENOENTs. `FsPool`
+  attaches to a free *existing* loop node and reclaims its own stale loops.
+- **overlay-on-overlay** blocked → btrfs loopback pool instead.
+
+### Switch-path cost + optimization
+btrfs ops on the loopback pool, micro-measured: snapshot ~13 ms (inherent
+commit), `mv` ~1 ms, delete ~1 ms, **`property set ro` ~12 ms** (commit).
+Optimizations: (1) reclaim a dying env's subvol as the node's FS layer via
+`mv` (no ro-set, no snapshot+delete) — `kill_old` 18→4 ms; (2) run the
+incoming env's provision snapshot inside the restore thread to overlap
+`dump_old` — `prep` 18→0.1 ms. Switch `total_inside_lock`: 100→88 ms. The
+residual ~29 ms over pure CRIU (59 ms) is the provision snapshot commit +
+dump/restore/snapshot I/O contention on the loopback-over-overlay image —
+an environment artifact (btrfs commits are far cheaper on a real disk).
+
 ## Outstanding work
 
-1. **Per-branch filesystem isolation (IN PROGRESS, M21).** Mechanism
-   validated: **btrfs subvolume per branch + plain-dir rootfs** (overlayfs
-   is blocked in this container; btrfs probe passed dump/restore +
-   cross-branch isolation). Remaining: integrate a btrfs pool + per-env
-   subvolumes into the controller's create/branch/restore/snapshot, and
-   capture the FS delta into each node so restore brings back its files.
-2. **`--lazy-pages` resume-and-go (MEASURED).** Eager restore scales with
-   base RSS (183 ms @ 371 MB, 296 ms @ 686 MB); lazy resume is ~52 ms,
-   usable +7 ms, ~independent of RSS. `mechanism.py` has the plumbing but
-   waits for full fault-in — change it to resume-and-go (let the daemon
-   backfill during LLM generation) to capture the win on large bases.
+1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
+   branch, integrated into the controller (default on), verified. Possible
+   follow-ups: `btrfs send` deltas for migration (#3); periodic GC of
+   leaked `live/` subvols across controller restarts; faster commits on a
+   real disk (loopback-over-overlay adds ~13 ms/snapshot here).
+2. **`--lazy-pages` is a dead end for the re-checkpoint loop (MEASURED).**
+   UFFD fill marks pages soft-dirty → next incremental dump is full. Only
+   usable for restore-then-discard (verify/terminal/attach). To make
+   restore fast AND keep small deltas needs the uffd-wp/`PAGEMAP_SCAN`
+   dirty-tracking patch (CRIU #2604) or TClone-style cross-container COW —
+   both patch-level. Eager ~296 ms is near the stock-CRIU floor.
 3. **Branch migration across VMs (designed + PoC'd, M20).** Build the
    export/import primitive on top of the proven relocatable chain; pair
    with the FS layer's CoW-delta (e.g. `btrfs send`) for the file side.
