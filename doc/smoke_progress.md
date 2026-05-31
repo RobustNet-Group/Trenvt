@@ -1186,6 +1186,35 @@ would bound disk for very long (hundreds-of-turns) trajectories — not
 needed for latency, available if disk matters. At extreme depth (1000+)
 the ~0.08 ms/level creep would motivate the same re-base.
 
+## Milestone 23 — Search-R1 env on TreeEnv vs naive (real-world workload) ✓
+
+Built a faithful mini **Search-R1** env (`controller/tests/eval_searchr1.py`,
+pure stdlib, offline) to validate TreeEnv on a real agentic-RL workload:
+- protocol matches Search-R1: policy emits `<search>q</search>`, env returns
+  `<information>top-k</information>`, final `<answer>…</answer>` scored by
+  exact-match on `normalize_answer` (drop articles, lowercase, strip punct).
+- retrieval is a hand-rolled **Okapi BM25** (k1=1.5, b=0.75) over a generated
+  factual corpus — building the inverted index is the **heavy one-time init**
+  (the canonical expensive step the real env's retriever load represents).
+- deterministic retrieval-driven policy (we measure env machinery +
+  amortization, not LLM skill); EM=1.00 confirms retrieval correctness.
+
+The comparison is the thesis in one number — does TreeEnv amortize the
+index build across rollouts?
+
+| mode | wall (K=8, T=3) | index build | branch/restore | EM | verified |
+|---|--:|--:|--:|--:|--:|
+| naive (rebuild/episode) | 37.4 s | **8× = 31.3 s** | — | 1.00 | 8/8 |
+| **treeenv** (build once, branch) | **10.4 s** | **1× = 4.0 s** | 267 ms | 1.00 | 8/8 |
+
+**3.62× faster at K=8, identical correctness.** Because restore is constant
+in K and chain depth (M22), the speedup grows with the sample count toward
+the asymptote `index_build / restore ≈ 3909/267 ≈ 14×`. This is exactly the
+M-workers-serve-N≫M-trajectories win, on a real env shape: naive RL infra
+(verl/AReaL/SkyRL) cold-resets a container — and re-pays the retriever/index
+load — every episode; TreeEnv pays it once and CRIU-restores a branch per
+rollout.
+
 ## Outstanding work
 
 1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
