@@ -31,6 +31,18 @@ log = logging.getLogger("treeenv.controller")
 
 
 @dataclass
+class Rollout:
+    """A logical trajectory in the warm pool. Either WARM (its process is
+    resident — env_id set) or COLD (only a snapshot on disk). Switching to a
+    warm rollout is a ~1 ms route (no CRIU); a cold one is restored on demand,
+    evicting the LRU warm rollout (background dump) if the pool is full."""
+    rid: str
+    bundle_path: str
+    snapshot_id: str                    # resume point when cold (latest dump)
+    env_id: str | None = None           # set iff warm/resident
+
+
+@dataclass
 class LiveEnv:
     """In-memory view of a running env-instance."""
     env_id: str
@@ -102,6 +114,7 @@ class Controller:
         mechanism: Mechanism | None = None,
         fs_isolation: bool = True,
         fs_pool: FsPool | None = None,
+        warm_slots: int = 8,
     ) -> None:
         self.nodes_dir = nodes_dir
         self.sockets_dir = sockets_dir
@@ -111,6 +124,15 @@ class Controller:
         self.mech = mechanism or Mechanism()
         self.live: dict[str, LiveEnv] = {}
         self.lock = asyncio.Lock()
+        # Warm pool: keep up to warm_slots rollouts resident so switching back
+        # to a recently-active one (e.g. A↔B ping-pong) is a ~1 ms route, not
+        # a ~150 ms disk restore. Rollouts beyond the cap are evicted LRU
+        # (dumped to a snapshot, killed). See pool_activate / M25.
+        self.warm_slots = max(1, warm_slots)   # ≥1: the active rollout must fit
+        self.rollouts: dict[str, Rollout] = {}
+        self._warm_order: list[str] = []   # rids, least-recently-used first
+        self._pinned: set[str] = set()     # rids mid-dispatch — not evictable
+        self._pool_lock = asyncio.Lock()   # serializes pool bookkeeping/eviction
         # Per-branch filesystem isolation via a btrfs subvolume pool. Each
         # env gets its own writable rootfs (CoW-snapshotted from a shared
         # base); each node's rootfs is captured read-only alongside its CRIU
@@ -472,6 +494,107 @@ class Controller:
                 parallel_wall_ms=parallel_wall,
             )
 
+    # ---------------- warm pool (resident rollouts + LRU eviction) ----------
+
+    def _touch_warm(self, rid: str) -> None:
+        if rid in self._warm_order:
+            self._warm_order.remove(rid)
+        self._warm_order.append(rid)   # MRU at the end
+
+    def _demote_rollout_for_env(self, env_id: str) -> None:
+        """If a rollout points at `env_id` (e.g. it was just destroyed),
+        mark it COLD so a later pool_activate restores instead of routing
+        into a dead PID. Self-heal for out-of-band destroy_env."""
+        for ro in self.rollouts.values():
+            if ro.env_id == env_id:
+                ro.env_id = None
+                if ro.rid in self._warm_order:
+                    self._warm_order.remove(ro.rid)
+
+    def _prune_warm_order(self) -> None:
+        """Drop tombstones — rids whose rollout is gone or no longer resident
+        — so _warm_order can't grow unbounded across out-of-band deaths."""
+        self._warm_order = [r for r in self._warm_order
+                            if (x := self.rollouts.get(r)) and x.env_id is not None]
+
+    async def _evict_to_capacity(self, keep: str) -> list[str]:
+        """Evict LRU warm rollouts (dump→snapshot→kill) until the resident
+        count is below warm_slots, never evicting `keep` or a pinned (mid-
+        dispatch) rollout. The eviction dump is an incremental delta; it only
+        runs on a cache MISS that needs a free slot."""
+        self._prune_warm_order()
+        evicted = []
+        while True:
+            warm = [r for r in self._warm_order
+                    if r != keep and r not in self._pinned
+                    and self.rollouts.get(r)
+                    and self.rollouts[r].env_id is not None]
+            if len(warm) < self.warm_slots:
+                break
+            victim_rid = warm[0]                       # least recently used
+            ro = self.rollouts[victim_rid]
+            prev_env = ro.env_id
+            snap = await self.snapshot(prev_env)       # persist its state (delta dump)
+            # Transition to COLD *before* destroying, so a destroy failure
+            # leaves a leaked process — not a warm pointer at a dead PID or
+            # an orphaned snapshot.
+            ro.snapshot_id = snap.id
+            ro.env_id = None
+            if victim_rid in self._warm_order:
+                self._warm_order.remove(victim_rid)
+            evicted.append(victim_rid)
+            await self.destroy_env(prev_env)
+        return evicted
+
+    async def pool_activate(
+        self, rid: str, base_snapshot: str | None = None,
+        bundle_path: str = "", lazy_pages: bool = False,
+    ) -> tuple[str, str]:
+        """Make rollout `rid` resident and return (env_id, status).
+        status ∈ {"warm_hit","cold_restore","cold_new"}. WARM hit is a no-op
+        route (~1 ms); a COLD rollout is restored from its snapshot, evicting
+        the LRU resident rollout first if the pool is full. The returned rid
+        is PINNED (non-evictable) until the caller releases it via
+        pool_release(rid) — so a concurrent activation can't evict the env
+        out from under an in-flight tool dispatch.
+
+        Serialized by _pool_lock (separate from the CRIU lock; order is always
+        pool_lock → CRIU lock, so no deadlock)."""
+        async with self._pool_lock:
+            ro = self.rollouts.get(rid)
+            # warm hit — but self-heal if the env died out-of-band.
+            if ro is not None and ro.env_id is not None:
+                if ro.env_id in self.live:
+                    self._touch_warm(rid)
+                    self._pinned.add(rid)
+                    return ro.env_id, "warm_hit"
+                ro.env_id = None                       # stale → fall through to restore
+                if rid in self._warm_order:
+                    self._warm_order.remove(rid)
+            # validate BEFORE any eviction side effect.
+            if ro is None and not base_snapshot:
+                raise ControllerError(f"new rollout {rid} needs base_snapshot")
+            await self._evict_to_capacity(keep=rid)
+            if ro is None:
+                cr = await self.create_env(bundle_path=bundle_path,
+                                           from_snapshot=base_snapshot, lazy_pages=lazy_pages)
+                self.rollouts[rid] = Rollout(rid=rid, bundle_path=bundle_path,
+                                             snapshot_id=cr.snapshot.id, env_id=cr.env.id)
+                status = "cold_new"
+            else:
+                cr = await self.create_env(bundle_path=ro.bundle_path,
+                                           from_snapshot=ro.snapshot_id, lazy_pages=lazy_pages)
+                ro.env_id = cr.env.id
+                status = "cold_restore"
+            self._touch_warm(rid)
+            self._pinned.add(rid)
+            return self.rollouts[rid].env_id, status
+
+    def pool_release(self, rid: str) -> None:
+        """Unpin a rollout after its tool dispatch completes, making it
+        evictable again."""
+        self._pinned.discard(rid)
+
     async def destroy_env(self, env_id: str) -> None:
         async with self.lock:
             live = self.live.pop(env_id, None)
@@ -485,6 +608,11 @@ class Controller:
             if self.fs is not None:
                 self.fs.destroy_live(env_id)
             self.store.delete_env(env_id)
+            # Self-heal the warm pool: a rollout pointing at this (now gone)
+            # env must not stay "warm", or a later pool_activate would route
+            # a tool into a dead PID. (No-op for eviction, which already
+            # demoted the rollout before calling destroy_env.)
+            self._demote_rollout_for_env(env_id)
 
     def get_env(self, env_id: str) -> EnvInstance | None:
         return self.store.get_env(env_id)

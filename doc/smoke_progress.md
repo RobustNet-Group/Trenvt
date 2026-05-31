@@ -1293,6 +1293,53 @@ only way to skip it is to keep the process resident.**
   (low under strict round-robin over N≫M; high when calls burst). A
   weighable knob (M), not a free win — left as an opt-in design.
 
+## Milestone 25 — warm pool: A↔B ping-pong without the disk round-trip ✓
+
+The switch-back case (A finishes turn 3, B finishes turn 2, switch back to
+A) has high locality: A was just live. Killing A and restoring it from disk
+is ~150 ms; keeping A's process resident makes switch-back a ~1 ms route.
+
+Measured prize (A↔B ping-pong, 200 MB base): **warm route 1.2 ms vs cold
+switch 157 ms (~130×)**, with independent state preserved. The controller
+already holds multiple envs resident, so this is a *policy*, not a
+rearchitecture.
+
+**`FsPool`-style warm pool** (`Controller(warm_slots=M)`, default 8):
+- `rollouts: rid → Rollout` (WARM = process resident, env_id set; COLD =
+  only a snapshot). `pool_activate(rid)`:
+  - warm hit → return its env_id (~0 ms, no CRIU);
+  - cold → `create_env(from_snapshot)`, evicting the LRU resident rollout
+    first (dump→snapshot→kill) if the pool is full.
+- `POST /v1/pool_step {rollout_id, tool, base_snapshot}` = activate + run one
+  tool. Eviction's dump is incremental (cheap) and only fires on a miss.
+
+Verified (`test_warm_pool.py`, both modes PASS):
+- warm_slots=8: A↔B ping-pong → **8/8 warm hits, ~0 ms activate**, per-rollout
+  state independent (A:4, B:4).
+- warm_slots=1 (forces evict each hop): 8 cold restores (~330 ms), and
+  **per-rollout state survives every evict→restore** (A:4, B:4) — the disk
+  round-trip is correct, just slower.
+
+So the warm pool turns switch-back from a ~150 ms disk restore into a ~1 ms
+route when the rollout is resident; misses fall back to the (correct,
+RSS-bound) restore. Trade-off: M·RSS resident memory; M and eviction policy
+are the knobs to size against the trainer's tool-call locality. No eval
+regression (default warm_slots=8 is inert unless `/v1/pool_step` is used).
+
+**Adversarial review (workflow) → 4 single-driver bugs fixed + concurrency
+hardened.** (1) `warm_slots≤0` IndexError → clamp to ≥1; (2) eviction
+`snapshot()`-then-`destroy_env()` corrupted the warm pointer on a destroy
+failure → transition to COLD *before* destroy; (3) an env destroyed
+out-of-band left a "warm" pointer at a dead PID → warm-hit liveness check +
+`destroy_env` self-heal (`_demote_rollout_for_env`) + `_warm_order` tombstone
+pruning; (4) eviction fired *before* request validation → validate first.
+Concurrency: a `_pool_lock` serializes pool bookkeeping/eviction and
+activated rollouts are PINNED (non-evictable) until their tool dispatch
+finishes (`pool_release`), so a concurrent activation can't evict an env
+mid-dispatch. Verified: 60 concurrent `/v1/pool_step` across 4 rids at
+warm_slots=2 → 0 errors, every rollout's counter exact
+(`probe_warm_concurrent.py`).
+
 ## Outstanding work
 
 1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
@@ -1317,3 +1364,9 @@ only way to skip it is to keep the process resident.**
 5. **Upstream `--trust-parent`** to criu-dev.
 6. **Orchestrator + multi-worker scaffolding** — the M-VM scheduler that
    places a sample's next turn on any free worker (depends on #1+#3).
+7. **Warm-pool snapshot/FS-chain GC (M25 review #8).** Every eviction dump +
+   cold-restore mints a new snapshot + fs layer that the warm-pool path never
+   reclaims, so long A↔B ping-pong grows on-disk bytes unbounded. Bound it
+   with periodic per-rollout chain consolidation (full dump → `delete_snapshot`
+   the now-unreferenced intermediate ancestors) — the M22 re-base idea applied
+   per rollout. Not a correctness bug; disk only.

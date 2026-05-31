@@ -10,6 +10,7 @@ Three surfaces, one app:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -111,6 +112,29 @@ class StepResponse(BaseModel):
     # deliberate diagnostics.
 
 
+class PoolStepBody(BaseModel):
+    """Warm-pool rollout step. The controller keeps up to `warm_slots`
+    rollouts resident, so stepping a rollout you recently left (A↔B
+    ping-pong) is a ~1 ms route, not a ~150 ms disk restore. A cold rollout
+    is restored (evicting the LRU resident one via a background dump)."""
+    rollout_id: str
+    tool: dict[str, Any]
+    base_snapshot: str | None = None     # required on the rollout's first activation
+    bundle_path: str = ""
+    auto_snapshot: bool = False
+    lazy_pages: bool = False
+
+
+class PoolStepResponse(BaseModel):
+    rollout_id: str
+    env_id: str
+    status: str                          # warm_hit | cold_restore | cold_new
+    result: dict[str, Any]
+    leaf_snapshot_id: str
+    exec_ms: float
+    activate_ms: float                   # ~1 ms on a warm hit; restore time on a miss
+
+
 class EnvInstanceView(BaseModel):
     env_id: str
     bundle_path: str
@@ -160,6 +184,36 @@ def _rpc_err(req_id: int | str | None, code: int, message: str, data: Any = None
     if data is not None:
         err["data"] = data
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+async def _dispatch_tool(controller: Controller, env_id: str, tool: dict,
+                         auto_snapshot: bool):
+    """Run one tool (exec_shell/exec_python/user tool) on a live env and return
+    (turn_result, result_dict). Raises HTTPException on bad input/controller
+    errors. Shared by /v1/step and /v1/pool_step."""
+    name = tool.get("name")
+    if not name:
+        raise HTTPException(422, "tool.name is required")
+    args = dict(tool.get("arguments") or {})
+    try:
+        if name == "exec_shell":
+            t = await controller.exec_shell(env_id, args["command"],
+                args.get("timeout", 30.0), auto_snapshot=auto_snapshot)
+            return t, {"stdout": t.stdout, "stderr": t.stderr, "exit_code": t.exit_code}
+        if name == "exec_python":
+            t = await controller.exec_python(env_id, args["code"],
+                args.get("timeout", 30.0), auto_snapshot=auto_snapshot)
+            return t, {"stdout": t.stdout, "stderr": t.stderr,
+                       "error": t.error, "vars": t.vars}
+        timeout = args.pop("timeout", 30.0)
+        t = await controller.call_user_tool(env_id, name, args, timeout=timeout,
+                                            auto_snapshot=auto_snapshot)
+        return t, {"result": t.tool_result, "stdout": t.stdout,
+                   "stderr": t.stderr, "error": t.error}
+    except KeyError as e:
+        raise HTTPException(422, f"missing tool argument: {e}")
+    except ControllerError as e:
+        raise HTTPException(400, str(e))
 
 
 # ---------------- app factory ----------------
@@ -337,6 +391,32 @@ def make_app(controller: Controller) -> FastAPI:
             attach_path=controller.attach_path(env_id),
             exec_ms=t.exec_ms,
             switch_ms=switch_ms, restore_ms=restore_ms, dump_ms=dump_ms,
+        )
+
+    @app.post("/v1/pool_step", response_model=PoolStepResponse)
+    async def pool_step(body: PoolStepBody) -> PoolStepResponse:
+        """Warm-pool rollout step: activate the rollout (warm route or cold
+        restore w/ LRU eviction) and run one tool. See PoolStepBody."""
+        t0 = time.monotonic()
+        try:
+            env_id, status = await controller.pool_activate(
+                body.rollout_id, base_snapshot=body.base_snapshot,
+                bundle_path=body.bundle_path, lazy_pages=body.lazy_pages)
+        except ControllerError as e:
+            raise HTTPException(400, str(e))
+        activate_ms = (time.monotonic() - t0) * 1000
+        # The rollout is pinned (non-evictable) by pool_activate; release it
+        # once the tool dispatch finishes so a concurrent activation can't
+        # evict the env mid-dispatch.
+        try:
+            t, result = await _dispatch_tool(controller, env_id, body.tool,
+                                             body.auto_snapshot)
+        finally:
+            controller.pool_release(body.rollout_id)
+        return PoolStepResponse(
+            rollout_id=body.rollout_id, env_id=env_id, status=status,
+            result=result, leaf_snapshot_id=t.snapshot_id,
+            exec_ms=t.exec_ms, activate_ms=activate_ms,
         )
 
     # ============ TreeEnv extensions ============
@@ -517,10 +597,16 @@ def make_app(controller: Controller) -> FastAPI:
 # ---------------- uvicorn entry ----------------
 
 def main() -> None:
+    import os
     import uvicorn
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    controller = Controller()
+    kw = {}
+    if "TREEENV_WARM_SLOTS" in os.environ:
+        kw["warm_slots"] = int(os.environ["TREEENV_WARM_SLOTS"])
+    if os.environ.get("TREEENV_FS_ISOLATION") == "0":
+        kw["fs_isolation"] = False
+    controller = Controller(**kw)
     app = make_app(controller)
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
 
