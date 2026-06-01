@@ -1340,6 +1340,39 @@ mid-dispatch. Verified: 60 concurrent `/v1/pool_step` across 4 rids at
 warm_slots=2 → 0 errors, every rollout's counter exact
 (`probe_warm_concurrent.py`).
 
+## Milestone 26 — gym-agnostic: a second, different-shaped env (SWE coding) ✓
+
+TreeEnv is a snapshot/restore + tool-routing substrate; it knows nothing
+about a specific gym. Extending to a new agent gym is two small pieces:
+1. **The env** — express the gym's tools+reward as Python loaded into the
+   sentinel (`@register_tool` / `exec_python`), or an OCI bundle for non-
+   Python envs. No controller change — the *same* bundle already served the
+   mini-terminal, Search-R1, and now a SWE env, just by sending code.
+2. **The adapter** — a thin shim mapping the framework's `step(action) →
+   obs/reward` onto tool calls. Already have the SkyRL `BaseTextEnv` adapter
+   (`skyrl_adapter.py`) + AEnv MCP (`tools/call`); verl-tool / OpenEnv /
+   `gym.Env` are the same ~50-line shape.
+
+To prove breadth beyond the retrieval/QA shape (Search-R1, M23), built a
+**SWE-bench / SkyRL-coding-style** env (`controller/tests/eval_swe.py`):
+the expensive init is a repo checkout + warming the import graph; turns
+**mutate the filesystem** (`edit_file`) so it depends on per-branch FS
+isolation (M21); reward = the test suite passes (execution reward). Pure
+stdlib + offline (`unittest`, no pip/network).
+
+Result (8000-module repo, K=8):
+
+| mode | wall | repo build | fixed | FS isolation |
+|---|--:|--:|--:|---|
+| naive (rebuild per episode) | 19.7 s | 8× (~2.0 s ea) | 8/8 | — |
+| **treeenv** (build once, branch) | **4.3 s** | **1× (2.1 s)** | 8/8 | A edit→PASS, **B sibling→FAIL** |
+
+**4.60× faster, identical correctness, and edits are isolated** — a sibling
+branch that didn't apply the fix still fails, confirming the M21 FS work in
+a real file-mutating gym. Two gyms of different shapes (retrieval QA +
+coding) now run on the unchanged controller; the win is the same
+amortize-the-heavy-init-across-rollouts thesis.
+
 ## Outstanding work
 
 1. **Per-branch filesystem isolation — DONE (M21).** btrfs subvolume per
