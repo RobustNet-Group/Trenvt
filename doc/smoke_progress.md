@@ -1403,3 +1403,118 @@ amortize-the-heavy-init-across-rollouts thesis.
    with periodic per-rollout chain consolidation (full dump → `delete_snapshot`
    the now-unreferenced intermediate ancestors) — the M22 re-base idea applied
    per rollout. Not a correctness bug; disk only.
+
+## Milestone 27 — text2sql gym: a third gym shape; CRIU preserves a C-extension's heap ✓
+
+A third gym shape (after retrieval/QA and code-editing): SkyRL-style
+text2sql. The agent emits `<sql>`, the env runs it against a DB; the final
+answer is scored by result-set equality vs the gold query (SkyRL's frozenset
+compare). To make it a TreeEnv showcase the DB is **in-memory** (sqlite3
+`:memory:`) — it must be built each fresh process, so building + indexing a
+large DB is the amortizable init (a file DB opens in microseconds, nothing
+to amortize). This also stress-tests CRIU on a **C-extension's internal
+state**: the entire in-memory SQLite (B-trees + page cache) lives in the
+sentinel heap, so a correct restore must bring the queryable DB back.
+
+Verified directly: build a 20 000-row `:memory:` table, snapshot, restore →
+the restored env queries `SELECT count(*),sum(x)` → **(20000, 199990000)**,
+exactly right. So CRIU preserves the live SQLite across restore.
+
+`controller/tests/eval_sql.py` (users=20k, orders=300k, K=6, T=2):
+
+| mode | wall | DB build | reward | verified |
+|---|--:|--:|--:|--:|
+| naive (build+index per episode) | 5.79 s | 6× (~636 ms ea) | 1.00 | 6/6 |
+| **treeenv** (build once, branch) | **2.37 s** | **1× (629 ms)** | 1.00 | 6/6 |
+
+**2.44× at K=6**, identical correctness; speedup grows with K toward
+`build/restore ≈ 636/162 ≈ 3.9×`. Needed `libsqlite3.so.0` in the bundle
+(added to `setup_bundle.sh`). Three gyms of different shapes (retrieval QA,
+coding, SQL) now run on the unchanged controller.
+
+## Milestone 28 — warm-pool end-to-end throughput (locality-dependent) ✓
+
+Wired a real gym (80 MB base, restore-bound) through `/v1/pool_step` under
+two schedules × warm_slots M, measuring throughput (`eval_warmpool.py`).
+G=6 rollouts × T=6 calls = 36 calls; M=1 ≈ no pool, M=G = all resident.
+
+| schedule | M=1 | M=3 (<G) | M=6 (=G) |
+|---|--|--|--|
+| round_robin (working set=G) | 3.5 calls/s, 0% hit | 3.8, 0% | **31.0, 83% → 8.7×** |
+| hot_set (1/3 hot, 70% of calls) | 5.3, 31% | **18.5, 78% → 3.5×** | 30.7, 83% |
+
+The pool converts ~279 ms cold restores into ~1 ms warm routes:
+- **with locality (hot_set), even M<G captures the hot subset** → 3.5× at M=3;
+- **without locality (round_robin) you need M=G** (8.7×); M<G **thrashes**
+  (LRU evicts each rollout before its reuse) → ~no benefit.
+
+So the warm pool is a memory-for-throughput trade whose payoff is set by
+the trainer's tool-call locality and how M compares to the working set —
+the knob behaves exactly as the M24/M25 analysis predicted, now measured
+end-to-end on a real gym.
+
+## Milestone 29 — the honest baseline: TreeEnv vs N parallel containers ✓
+
+The simple tasks (M23/26/27) compared against *naive sequential rebuild*,
+which flatters TreeEnv. The real production baseline is **N concurrently-
+live containers**, and for a LIGHT per-rollout footprint they fit in RAM and
+run with zero switch cost — TreeEnv adds nothing. TreeEnv's *unconditional*
+value is MEMORY: serve N≫M trajectories in M·R resident bytes vs N·R.
+
+`eval_parallel_vs_treeenv.py` makes the baseline FAIR — both share the base
+init (parallel does N restores from ONE snapshot, not N rebuilds) — so it
+isolates the memory axis. Each rollout holds R MB (stand-in for a loaded
+model / big index / large heap). R=400 MB, N=12, M=3:
+
+| | N=12 live (parallel) | TreeEnv M=3 |
+|---|--:|--:|
+| **peak RSS** | **4.78 GB** (N·R) | **1.20 GB** (M·R) — **4× less** |
+| wall | 3.91 s | 9.65 s |
+
+- **Memory (unconditional win):** TreeEnv caps at M·R; parallel grows N·R.
+  In a 14 GB budget @ 400 MB/rollout, N-parallel serves ~35 rollouts then
+  OOMs; TreeEnv serves ANY N at ~1.2 GB (rest live as on-disk snapshots).
+- **Wall (the cost):** TreeEnv is slower here — round-robin with M<N is
+  LRU-pessimal (every call a restore) AND the single-controller serializes
+  CRIU ops (a real M-VM deployment parallelizes restores across workers).
+  With locality or M≈working-set, wall is competitive (M28); the memory win
+  always holds.
+
+**Two distinct TreeEnv advantages, stated honestly:**
+1. *vs naive rebuild-per-episode* — init amortization (2.4–4.6×, M23/26/27).
+   A SMART parallel baseline that restores from a prebuilt image also gets
+   this, so it's not unique to TreeEnv.
+2. *vs smart all-live parallel* — **memory**: M·R vs N·R, growing with N.
+   This is the real thesis and is unconditional (M29).
+
+**When to use what:** light per-rollout RSS and N·R ≤ RAM → just run N
+parallel (free, faster). Heavy RSS or large N where N·R > RAM → TreeEnv
+(or a hybrid: M live workers, each multiplexing N/M rollouts, paying
+restore latency only on warm-pool misses). The simple tasks so far live in
+the first regime — the next step (M30?) is a genuinely heavy/long agentic
+task (GB-class working set, many turns) where N-parallel is infeasible and
+TreeEnv's memory multiplexing is the enabling capability, not a nicety.
+
+### Reality check — are the demo gyms even heavy enough? (measured)
+
+Per-rollout resident set of the three gyms (VmRSS after init):
+
+| gym | per-rollout RSS | N-parallel that fit in 14 GB |
+|---|--:|--:|
+| search (120k docs) | 232 MB | ~61 |
+| SWE (8k modules) | 29 MB | ~493 |
+| SQL (600k rows) | 40 MB | ~354 |
+
+So all three are LIGHT — a normal RL batch (16–64 rollouts) fits as N live
+containers with room to spare. **For these tasks N-parallel is free and
+TreeEnv's multiplexing is unnecessary** (confirming the critique). TreeEnv's
+memory win is the *enabling* capability only at **GB-class** per-rollout
+footprints: a coding agent with a language server + build tree + loaded
+model, a browser / computer-use agent (~0.5–1 GB/instance), or large
+dense-index RAG. At R≈1.5 GB a 64-rollout batch needs ~96 GB to keep live —
+infeasible — while TreeEnv at M=4 needs ~6 GB. **That heavy/long-horizon
+regime is the next task to build** (M30): a genuinely GB-class agent where
+all-live parallel is impossible, so TreeEnv isn't an optimization but the
+thing that makes the batch runnable at all. Init-amortization (M23/26/27)
+and FS isolation (M21/26) are bonuses on top; the load-bearing claim is
+memory multiplexing on heavy envs.
