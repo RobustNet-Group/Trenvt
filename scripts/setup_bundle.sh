@@ -40,7 +40,7 @@ sudo cp /usr/bin/python3.12 "$ROOTFS/usr/bin/"
 sudo ln -sf python3.12 "$ROOTFS/usr/bin/python3"
 # Shared libs from `ldd /usr/bin/python3.12`
 sudo mkdir -p "$ROOTFS/usr/lib/x86_64-linux-gnu"
-for lib in libm.so.6 libz.so.1 libexpat.so.1 libc.so.6; do
+for lib in libm.so.6 libz.so.1 libexpat.so.1 libc.so.6 libsqlite3.so.0; do
     sudo cp /lib/x86_64-linux-gnu/"$lib" "$ROOTFS/usr/lib/x86_64-linux-gnu/"
 done
 sudo cp /lib64/ld-linux-x86-64.so.2 "$ROOTFS/usr/lib64/"
