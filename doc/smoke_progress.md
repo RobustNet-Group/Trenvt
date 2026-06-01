@@ -1474,6 +1474,12 @@ model / big index / large heap). R=400 MB, N=12, M=3:
 - **Memory (unconditional win):** TreeEnv caps at M·R; parallel grows N·R.
   In a 14 GB budget @ 400 MB/rollout, N-parallel serves ~35 rollouts then
   OOMs; TreeEnv serves ANY N at ~1.2 GB (rest live as on-disk snapshots).
+
+  Measured at GB-class (R=1 GB, the regime that matters): N=8 parallel =
+  **7.87 GB** (a 12-rollout batch OOMs a 12 GB box at ~12 live); TreeEnv
+  M=2 = **1.98 GB**, serving any N. wall 6.4 s (parallel) vs 11 s (TreeEnv,
+  M<N round-robin + single-controller serialization) — memory is the win,
+  wall is the cost.
 - **Wall (the cost):** TreeEnv is slower here — round-robin with M<N is
   LRU-pessimal (every call a restore) AND the single-controller serializes
   CRIU ops (a real M-VM deployment parallelizes restores across workers).
