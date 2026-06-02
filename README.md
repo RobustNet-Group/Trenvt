@@ -41,8 +41,6 @@ flowchart TB
     subgraph T["RL trainer — N rollouts on M workers"]
         A["SkyRL / gym adapter"]
     end
-    A -->|"HTTP: /v1/step · /v1/pool_step · MCP tools/call"| API
-
     subgraph C["treeenv controller — one root-owned process"]
         API["api.py — REST + MCP"]
         CTRL["controller.py — lifecycle · warm pool · switch"]
@@ -54,14 +52,14 @@ flowchart TB
         CTRL --> FSP
         CTRL --> DB
     end
-
-    MECH -->|"dump / restore"| E
-    FSP -->|"per-branch rootfs"| E
     subgraph E["env-instance — runc container"]
         S["sentinel (PID 1)<br/>/tmp/repl.sock JSON · /tmp/attach.sock PTY"]
         W["persistent shell / python REPL"]
         S --> W
     end
+    A -->|"HTTP: /v1/step · /v1/pool_step · MCP tools/call"| API
+    MECH -->|"dump / restore"| E
+    FSP -->|"per-branch rootfs"| E
     E -.->|"CRIU images + btrfs snapshot"| SN[("snapshot tree<br/>base → branches")]
 ```
 
@@ -71,22 +69,22 @@ flowchart TB
 sequenceDiagram
     participant Tr as Trainer
     participant Ct as Controller
-    participant FS as FsPool (btrfs)
-    participant Cr as CRIU/runc
-    Note over Tr: rollout A just generated turn t; its tool call is ready
-    Tr->>Ct: POST /v1/pool_step (rollout=A, tool=…)
+    participant FS as FsPool
+    participant Cr as CRIU
+    Note over Tr: rollout A generated turn t, tool call ready
+    Tr->>Ct: POST /v1/pool_step rollout=A
     alt A resident in warm pool
-        Ct-->>Tr: warm hit — run tool (~0 ms activate)
+        Ct-->>Tr: warm hit, run tool, ~0 ms activate
     else A on disk
-        par overlap
-            Ct->>FS: provision A's branch rootfs (CoW clone)
+        par restore overlaps FS provision
+            Ct->>FS: provision A branch rootfs, CoW
         and
-            Ct->>Cr: restore A from its last snapshot (~RSS-bound)
+            Ct->>Cr: restore A from last snapshot, RSS-bound
         end
         Cr-->>Ct: A live
-        Ct-->>Tr: run tool call (exec)
+        Ct-->>Tr: run tool call exec
     end
-    Note over Ct,Cr: dump of the evicted env is deferred → off the hot path
+    Note over Ct,Cr: dump of evicted env deferred, off the hot path
 ```
 
 ---
