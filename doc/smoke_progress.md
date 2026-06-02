@@ -1,5 +1,9 @@
 # Mode 2 Smoke Test — Progress Log
 
+> **This is the chronological dev log** — the "Milestone N" numbers are just
+> timestamps. To find a result by *what it is*, use [`findings.md`](findings.md)
+> (organized by topic) or [`results.md`](results.md) (reproduced recipe output).
+
 Goal: prove the runc + CRIU incremental-chain pipeline works end-to-end inside this `--privileged` Docker dev container, before we build the orchestrator/worker scaffolding around it.
 
 ## Environment

@@ -7,30 +7,35 @@ don't start the controller first. All gyms are **offline** (no pip / no network)
 ```bash
 bash scripts/recipes/00_setup.sh          # one-time: patched CRIU + OCI bundle
 bash scripts/recipes/<recipe>.sh [args]   # run a gym; extra args pass through
+bash scripts/recipes/run_all.sh           # reproduce every recipe -> /tmp/treeenv_results/
 ```
 
 Run as your normal user; the eval `sudo`s to launch the controller (CRIU/runc
-need root). Override the venv with `TREEENV_VENV=/path` (default `/home/ubuntu/.venv`).
+need root). Override the venv with `TREEENV_VENV=/path` (default `$HOME/.venv`).
+Captured results for all recipes live in [`doc/results.md`](../../doc/results.md).
 
 ## Gym tasks
 
-| recipe | gym shape | what it demonstrates | log |
-|---|---|---|---|
-| `benchmark_aenv.sh` | shell + in-memory python | benchmark of record: cold-start vs incremental c/r, random branch-switching, state verified | headline |
-| `gym_searchr1.sh` | retrieval / QA (`<search>`/`<answer>`) | amortize a built BM25 index across rollouts vs rebuild-per-episode | M23 |
-| `gym_swe.sh` | coding (edit_file + run_tests) | execution reward + per-branch **btrfs FS isolation** (concurrent edits don't collide) | M26 |
-| `gym_sql.sh` | text2sql (`<sql>`) | in-memory SQLite (a C-extension heap) rebuilt then **survives CRIU**, frozenset-scored | M27 |
-| `gym_data_agent.sh` | GB-class data agent | **per-turn breakdown**: tool-call `exec` is invariant warm vs cold — TreeEnv never touches the tool path | M30 |
+| recipe | gym shape | what it demonstrates |
+|---|---|---|
+| `benchmark_aenv.sh` | shell + in-memory python | benchmark of record: cold-start vs incremental c/r, random branch-switching, state verified |
+| `gym_searchr1.sh` | retrieval / QA (`<search>`/`<answer>`) | amortize a built BM25 index across rollouts vs rebuild-per-episode |
+| `gym_swe.sh` | coding (edit_file + run_tests) | execution reward + per-branch **btrfs FS isolation** (concurrent edits don't collide) |
+| `gym_sql.sh` | text2sql (`<sql>`) | in-memory SQLite (a C-extension heap) rebuilt then **survives CRIU**, result-set scored |
+| `gym_data_agent.sh` | GB-class data agent | **per-turn breakdown**: tool-call `exec` is invariant warm vs cold — TreeEnv never touches the tool path |
 
-## Analysis (not gyms — the "is it actually worth it?" tools)
+## Comparison recipes (not gyms)
 
-| recipe / tool | question |
+| recipe | question |
 |---|---|
-| `compare_parallel.sh` | TreeEnv vs N live containers — the honest memory trade (M·R vs N·R), M29 |
-| `warmpool_throughput.sh` | warm-hit rate vs slots M and schedule locality, M28 |
-| `controller/tests/probe_restore_bottleneck.py` | why TreeEnv's wall > parallel: restore *count*, not cost (M31) |
-| `controller/tests/sim_multi_dataset.py` | real agent-trace access patterns; eviction policy is workload-specific (M32/M33) — *needs HF network* |
-| `controller/tests/probe_mem_cpu.py` | per-rollout RSS/CPU; cross-rollout dedup is untapped (M34) |
-| `controller/tests/probe_shell_cr.py` | C/R a live shell — general / Terminal-Bench-shaped environment (M35) |
+| `compare_parallel.sh` | TreeEnv vs N live containers — the honest memory trade (M·R vs N·R) |
+| `warmpool_throughput.sh` | warm-hit rate and throughput vs slots M and schedule locality |
 
-See `doc/smoke_progress.md` for the per-milestone measurements behind each.
+## Behind the design
+
+The one-off investigation scripts that produced TreeEnv's findings (restore
+latency, real-trace access patterns, memory/CPU, live-shell C/R) are archived in
+[`.legacy/experiments/`](../../.legacy/experiments/) — each named by what it
+answers. The conclusions are organized by topic in
+[`doc/findings.md`](../../doc/findings.md); the chronological log is
+`doc/smoke_progress.md`.

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "treeenv"
+version = "0.1.0"
+description = "Turn-level temporal multiplexing of sandbox state for agentic RL training — CRIU + btrfs branch/restore so M workers serve N >> M trajectories."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "xenshinu", email = "liuxs@umich.edu" }]
+keywords = ["reinforcement-learning", "agents", "criu", "checkpoint-restore", "sandbox", "rl-environments"]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "httpx>=0.27",
+    "pydantic>=2",
+]
+
+[project.urls]
+Repository = "https://github.com/RobustNet-Group/Trenvt"
+
+[project.scripts]
+treeenv = "treeenv.cli:main"                 # the CLI: new / exec / snap / restore / attach / switch / ls / tree
+treeenv-controller = "treeenv.api:main"      # run the HTTP controller (== python -m treeenv.main)
+
+[tool.setuptools]
+package-dir = { "" = "controller" }
+
+[tool.setuptools.packages.find]
+where = ["controller"]
+include = ["treeenv*"]
