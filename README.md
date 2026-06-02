@@ -85,6 +85,51 @@ See `doc/smoke_progress.md` for the per-milestone log and the three
 optimizations that produced this: setup amortization, parallel
 `/v1/switch`, and leader mode + deferred post-restore dump.
 
+## Gyms
+
+TreeEnv is gym-agnostic: the engine (CRIU + btrfs) is unchanged; each gym is a
+small adapter + eval. Recipes are one command each and offline — see
+`scripts/recipes/README.md`.
+
+| gym | shape | log |
+|-----|-------|-----|
+| AEnv multi (benchmark of record) | shell + in-memory python | headline above |
+| Search-R1 | retrieval/QA (`<search>`/`<answer>`); a BM25 index built once, branched per rollout | M23 (~3.62×) |
+| SWE / coding | `edit_file` + `run_tests`, execution reward, per-branch FS isolation | M26 (~4.60×) |
+| text2sql | `<sql>`; in-memory SQLite (a C-extension heap) survives CRIU, frozenset-scored | M27 (~2.44×) |
+| GB-class data agent | per-turn breakdown — tool-call `exec` is invariant warm vs cold | M30 |
+
+```bash
+bash scripts/recipes/00_setup.sh        # one-time: patched CRIU + bundle
+bash scripts/recipes/gym_searchr1.sh    # then any gym, one command (args pass through)
+```
+
+## Warm pool & where the value actually is
+
+The warm pool (`POST /v1/pool_step`, `TREEENV_WARM_SLOTS=M`) keeps up to M
+rollouts resident so a hit skips the RSS-bound restore. What's worth optimizing,
+measured against real agent traces and an N-parallel baseline:
+
+- **vs N live containers** (M29): TreeEnv trades wall-clock for **memory** —
+  M·R resident vs N·R; its value needs GB-class per-rollout RSS.
+- **the wall-clock gap** (M31) is restore *count*, not per-restore cost; misses
+  hide inside the multi-second generation gap (M30).
+- **access pattern** (M32/M33), replayed from real SWE/web agent trajectories:
+  recency/LRU is no better than random, the best eviction policy is workload-
+  specific, and policy is 2nd-order because the regime is generation-bound.
+- **memory & CPU** (M34): per-rollout CPU is ~0 between turns (RAM binds, not
+  CPU); cross-rollout page dedup — clones share one base — is the biggest
+  untapped lever.
+
+## General environment (Terminal-Bench shape)
+
+The CRIU(process+memory) + btrfs(filesystem) pair checkpoints a *general* OS
+environment, including a **live shell**: a persistent `/bin/sh` keeps its cwd,
+exported env vars, and the same PID across dump → destroy → restore, and file
+writes persist via the branch (M35, `controller/tests/probe_shell_cr.py`). A
+Terminal-Bench-style gym is then just a persistent pipe-shell backend + a fuller
+base rootfs.
+
 ## Layout
 
 ```
@@ -98,8 +143,12 @@ controller/
     skyrl_adapter.py   # SkyRL BaseTextEnv drop-in
     main.py            # uvicorn entry
   tests/
-    eval_aenv_multi.py # the benchmark of record
-    test_skyrl_adapter.py
+    eval_aenv_multi.py        # benchmark of record (shell + python)
+    eval_searchr1.py / eval_swe.py / eval_sql.py / eval_per_turn.py  # the gyms
+    eval_warmpool.py / eval_parallel_vs_treeenv.py                   # warm-pool / memory comparison
+    sim_multi_dataset.py / sim_warmpool_replay.py / analyze_axt_traces.py  # real-trace access-pattern study
+    probe_*.py                # restore-bottleneck, mem/cpu, shell-c/r, ...
+    test_*.py                 # unit/integration (skyrl adapter, fspool, fs isolation, ...)
 bundle/
   sentinel.py          # PID 1 of every env-instance:
                        #   /tmp/repl.sock  — JSON REPL (AEnv tools)
@@ -110,6 +159,7 @@ scripts/
   treeenv              # the CLI (just a shim over `python -m treeenv.cli`)
   setup_bundle.sh
   run_controller.sh
+  recipes/             # one runnable script per gym + analysis (see recipes/README.md)
 criu-patches/
   0001-trust-parent.patch
 doc/

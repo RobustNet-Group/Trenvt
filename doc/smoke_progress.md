@@ -1524,3 +1524,234 @@ all-live parallel is impossible, so TreeEnv isn't an optimization but the
 thing that makes the batch runnable at all. Init-amortization (M23/26/27)
 and FS isolation (M21/26) are bonuses on top; the load-bearing claim is
 memory multiplexing on heavy envs.
+
+## Milestone 30 — GB-class data agent + per-turn breakdown: tool-call latency is unaffected ✓
+
+Task (a): a heavy, real, restore-friendly agent — an in-memory SQLite of
+8M orders + indexes (~0.6 GB resident; 21 s to build+index = the amortized
+init; `PRAGMA temp_store=MEMORY` so the index sort doesn't spill to the
+64 MB /tmp tmpfs). Each turn runs a real JOIN+SUM aggregate (~640 ms — the
+"tool call"). Driven through `/v1/pool_step`, `eval_per_turn.py` splits each
+turn into `activate_ms` (warm route / cold restore — the TreeEnv cost) and
+`exec_ms` (the query — must be invariant).
+
+Per the motivation: in real RL the model generates for seconds between
+tool calls, so the metric that matters is per-tool-call latency, and the
+switch is paid in the gap. Result (G=4, T=3):
+
+| | warm (resident) | cold (restore) |
+|---|--:|--:|
+| **exec/query (tool call)** | **641 ms** | **684 ms** — identical |
+| activate (switch) | **0.01 ms** | ~942 ms |
+
+- **exec is the same warm vs cold → TreeEnv never touches the tool path.**
+  The tool call costs exactly what it would in a dedicated container.
+- The only TreeEnv cost is `activate`: ~0 for a resident rollout; ~0.9 s to
+  restore a cold ~0.6 GB env. It is paid BETWEEN turns. With ~8 s of
+  generation/turn, that restore is ~8× smaller than the gap — overlap it
+  (prefetch the next rollout during the current generation) and the agent's
+  perceived tool-call latency stays ≈ exec.
+
+So the answer to "are we affecting tool-call latency?" is **no**: the tool
+call (exec) is unaffected; the switch is an inter-turn cost that hides in
+the generation gap. Realizing the overlap is the next feature — async
+prefetch: restore the rollout whose tool call is coming while others
+generate (REAP/FaaSnap-style, M20 research). The per-turn instrumentation
+(activate vs exec on every `/v1/pool_step`) is what a scheduler would use to
+decide when to prefetch.
+
+## Milestone 31 — what the wall-clock gap vs parallel actually IS (restore COUNT, not cost) ✓
+
+M29 left TreeEnv ~1.7× slower in raw wall (11.07 s vs 6.40 s, R=1000/N=8/M=2).
+`probe_restore_bottleneck.py` decomposes that gap by fixing N=8, T=3, R=300 MB
+and sweeping the warm-pool size M, counting cold restores (misses) vs warm
+hits per step:
+
+| M | wall | #cold | #warm | hit% | Σcold_act | exec |
+|--:|--:|--:|--:|--:|--:|--:|
+| parallel(N=8) | 2.32 s | 8 (once) | — | — | 2.26 s bringup | 0.03 s |
+| 1 | 9.07 s | 24 | 0 | 0% | 9.01 s | 0.03 s |
+| 2 | 9.74 s | 24 | 0 | 0% | 9.68 s | 0.03 s |
+| 4 | 9.29 s | 24 | 0 | 0% | 9.23 s | 0.03 s |
+| 8 (=N) | 2.31 s | 8 | 16 | 67% | 2.27 s | 0.01 s |
+
+The bottleneck is **the number of CRIU restores, not their cost** — per-restore
+latency is identical for both (parallel 283 ms, treeenv 284–403 ms; both are
+one RSS-bound restore, both serialized through the single global CRIU lock).
+Three compounding terms:
+1. **wall ≈ Σ(cold restores)**, exec is ~0 → TreeEnv's wall is *all* restore time.
+2. **Miss count** = N×T at M<N, dropping to N (first round only) at M=N. Note
+   M=4 still gives **0% hit**: round-robin access over a working set of 8 is the
+   *worst case* for LRU — by the time you revisit r0 it's been evicted. So the
+   crossover under this access pattern is sharp (M must reach N), and at M=N
+   TreeEnv *is* the parallel case (2.31 ≈ 2.32 s).
+3. **Serialization**: misses can't overlap (global CRIU lock) → wall = Σ, not max.
+   Parallel's bringup is serialized too (8×283 ms = 2.26 s) but paid once; TreeEnv
+   re-pays per turn, so the gap **grows with T** (parallel amortizes bringup over
+   all turns for free; TreeEnv re-restores every turn it isn't resident).
+
+Crucially this is all measured with **zero generation gap** (back-to-back
+`N+=1` turns), which exposes raw restore time as pure overhead. With M30's
+realistic multi-second gap the ~283 ms restore fits inside it; the wall-clock
+"loss" is not the real-RL metric (per-tool-call latency is — M30). Levers:
+raise M (memory↔latency knob), access-order-aware/Belady eviction instead of
+LRU (kills the round-robin thrash), **async prefetch** during the gen gap (the
+capstone), and — for the bringup/miss burst specifically — lifting independent
+restores out of the single global lock so they overlap (bounded by memory
+bandwidth: N×R bytes must still be faulted in).
+
+## Milestone 32 — what the REAL access pattern is (driven by real agent traces) ✓
+
+Two of M31's proposed levers — async prefetch and access-order-aware eviction —
+both assume something about *when/which* tool call comes next. To test that
+against reality we pulled real long-horizon agent traces and measured the
+access pattern instead of assuming round-robin. Source:
+`AxT-dev/swe-agent-lm-32b-r2e-gym-trajectories` (HF) — the one trajectory
+dataset of 39 surveyed that records **per-turn** generation time + completion
+tokens (most record neither). `analyze_axt_traces.py` parsed a 60 MB / 58-traj
+head of the ctx131072 split; `sim_warmpool_replay.py` replays N rollouts (real
+per-turn `llm_exec_time` as the inter-arrival gap, real horizons) against an
+M-slot warm pool under several eviction policies. Findings:
+
+- **Horizons are long** (median 19.5 agent steps, mean 23.7, max 77; 50% ≥20).
+  The per-turn re-restore penalty (M31) compounds over many turns.
+- **The regime is generation-bound**: per-turn gen gap p50=2.2 s / mean=4.9 s /
+  p90=12.6 s, while the tool-call exec is p50=0.12 s. **100% of turns have a
+  gen gap ≥ a 0.6 s restore; 99% ≥ 0.9 s.** Restore ≪ gap ≪ never-touches-exec.
+- **Arrivals are ~memoryless**: lag-1 autocorrelation of turn duration = −0.17
+  (≈0, mildly mean-reverting) → you cannot predict the next caller → **async
+  prefetch and any recency heuristic have nothing to bite on**. Confirmed in
+  sim: LRU ≈ RANDOM ≈ FIFO at every M (e.g. N=32, M=8: 32.7/33.9/34.6%).
+- **But the oracle is far better** (Belady 59.4% at M=8) — the structure is in
+  the *future* (who terminates, who's mid-long-turn), not the past. The one
+  piece that's **runtime-observable is termination**: every trajectory ends
+  with a `finish` action. Freeing that slot immediately, plus evicting the
+  just-served rollout among the live ones (it's gone ~a full gen turn), gives
+  **MRU+DONE = 39.7%** (N=32,M=8) — best deployable, ~25–37% of the LRU→Belady
+  gap recovered. (MRU *without* DONE is worst — dead rollouts never become
+  "most-recent" so they clog slots; DONE is what unlocks MRU.)
+
+| N=32 | M=4 | M=8 | M=16 |
+|---|--:|--:|--:|
+| Belady (oracle) | 38.1% | 59.4% | 80.4% |
+| **MRU+DONE** (deployable) | 22.2% | 39.7% | 64.1% |
+| LRU ≈ RANDOM | ~16% | ~33% | ~59% |
+| tool-call latency (LRU, 0.5 s restore) | 731 ms | 648 ms | 519 ms |
+
+The decisive point: eviction policy is **second-order**. Per-tool-call latency
+is 332–800 ms across *all* M and policies — a miss adds only one ~0.5 s restore
+on top of a 0.12 s exec, and the 4.9 s gen gap dwarfs it (the restore overlaps
+*other* rollouts' generation regardless of policy). So policy buys **memory**
+(higher hit at smaller M), not latency. First-order levers are therefore (1)
+pick M for the memory budget and accept that misses cost a bounded, gap-hidden
+restore, and (2) shrink the restore itself (the entire per-miss penalty) rather
+than chase hit rate. `finish`-action eviction is a cheap, correct win worth
+wiring into the pool; prefetch is not worth building. Tools:
+`analyze_axt_traces.py`, `sim_warmpool_replay.py`.
+
+## Milestone 33 — cross-dataset generalization: the access pattern is workload-specific ✓
+
+M32 was one model/domain. Using the insight that — at constant per-token time —
+the inter-tool-call gap ∝ assistant RESPONSE LENGTH and the arrival ORDER is
+just cumulative response length, we no longer need timed data: any dataset with
+message text works. `sim_multi_dataset.py` pulls trajectory samples via the HF
+datasets-server `/rows` API, extracts per-rollout response-length sequences, and
+replays N=32 rollouts through the M-slot pool. Four datasets, three models, two
+domains (M=8, M/N=0.25):
+
+| dataset (model, domain) | horizon p50 | resp-len autocorr | Belady | LRU | RANDOM | MRU+DONE |
+|---|--:|--:|--:|--:|--:|--:|
+| SWE-agent (llama-70b, code) | 17 | +0.28 | 59% | 31% | 35% | **47%** |
+| OpenHands (Qwen3-480B, code) | 65 | −0.10 | 63% | 38% | 37% | 32% |
+| AxT (SWE-LM-32B, code) | 19 | −0.18 | 59% | 34% | 35% | **39%** |
+| NNetNav (llama-8b, web) | 9 | +0.05 | 51% | 22% | 28% | **46%** |
+
+Robust across all four: **(1) Belady ≈ 2× LRU** — exploitable future-structure
+always exists; **(2) LRU ≈ RANDOM and LRU never beats RANDOM** (NNetNav M=16:
+LRU 45% < RANDOM 55%) — recency is non-predictive, sometimes counterproductive;
+**(3) hit rate scales with M**, → 91–98% at M=N (cold-start first-access miss,
+lower for short horizons). **Not** robust: the best deployable policy flips —
+**MRU+DONE wins big on the three short-horizon sets (+5…+24 pts over LRU) but
+loses on long-horizon Qwen3 (−6)**; the split tracks horizon/termination rate
+(short → frequent `finish` + recently-served-won't-return-soon → MRU+DONE wins;
+long → rare in-window termination → MRU's downside shows), not autocorrelation.
+Methodology corrections that materially moved results (kept honest): counted
+tool-call *argument* tokens for OpenHands (not just `content`); used NNetNav
+`len(output)` not `n_tokens` (the latter is prompt+output and the web prompt
+grows each step → fake +0.72 autocorr → corrected to +0.05); AxT via
+`completion_tokens`. Verdict: there is **no universal access pattern** — it is
+model/scaffold/domain-specific. Recency is the wrong default; clairvoyance ~2×s
+hit rate but isn't deployable; a fixed clever policy (MRU+DONE) helps most
+workloads but backfires on long-horizon ones. Reliable, always-safe wins:
+**terminal/`finish` eviction** (free a slot when a rollout ends) and an optional
+**adaptive base** (LRU vs MRU chosen from measured termination rate). But since
+policy is 2nd-order for latency (generation-bound, M32), the high-leverage moves
+remain M (memory budget) and restore cost. Tool: `sim_multi_dataset.py`.
+
+## Milestone 34 — per-rollout memory + CPU footprint; cross-rollout dedup is untapped ✓
+
+If eviction policy is 2nd-order (M32/M33) and the binding constraint is resident
+memory, then the optimization frontier is R (per-rollout footprint) and restore
+cost — not CPU. `probe_mem_cpu.py` measures it directly (working set 300 MB,
+M=4 clones from one base, via `smaps_rollup` + `/proc/<pid>/stat`):
+
+| | measured |
+|---|--:|
+| controller RSS / PSS | **2 MB / 1 MB** (the one daemon — genuinely lightweight) |
+| per-rollout RSS (300 MB ws) | **315 MB** (~14 MB env overhead) — **all private anon, 0 shared** |
+| 4 clones, sum RSS = sum PSS | **1232 MB** — i.e. **zero cross-rollout sharing out of the box** |
+| 4 idle envs, CPU over 3 s | **0.000 s (0%/env)** — idle between turns |
+
+Two clean facts: per-rollout memory ≈ the working set itself, and idle CPU is
+**literally zero** (the sandbox does nothing during the seconds-long generation
+gap) — so **RAM residency binds, not compute**, and packing many rollouts per
+core is free. The headline is `sum PSS == sum RSS`: M rollouts cloned from one
+base today cost the full M·R with **no page sharing**, even though their pages
+are largely identical. That is the biggest untapped lever. Attempted to trigger
+it with KSM + `PR_SET_MEMORY_MERGE`, but the **minimal bundle Python lacks
+`ctypes`** (no libffi) so the in-env `prctl` throws — KSM stayed at
+`pages_sharing=0`. The principled fix is anyway not scan-based KSM but
+**CoW-from-shared-base / fork-from-snapshot** (Catalyzer sfork / FaaSnap, M20
+notes): restore the base once, share its physical pages across clones by CoW,
+diverge only on the per-turn delta → resident cost `base + M·δ` instead of M·R.
+Optimization opportunities beyond eviction, ranked by leverage: (1) **cross-
+rollout page dedup** (CoW-from-base; or KSM via a `process_madvise` from the
+root controller, no in-env ctypes needed); (2) trim R (smaller bundle, lazy
+imports); (3) **parallel restores** — lift independent restores out of the
+single global CRIU lock (M31); (4) keep base pages in page cache so re-restores
+read RAM not disk; (5) lazy restore for the terminal/restore-then-discard path
+(M24). Tool: `probe_mem_cpu.py`.
+
+## Milestone 35 — general environment: checkpoint/restore a live shell (Terminal-Bench shape) ✓
+
+Question: can TreeEnv support a *general* OS environment (open/write/mkdir/save,
+a persistent shell) like Terminal-Bench — i.e. can we C/R bash? The sentinel
+already documents the tension (its lazy-PTY note): a live PTY trips CRIU's
+ctty-inheritance check on dump, so the interactive `sh -i` is spawned only on
+human attach and torn down before snapshot. The clean path is a persistent shell
+on **pipes** (no controlling TTY → no ctty trip). `probe_shell_cr.py` proves it
+with zero mechanism change: spawn a persistent `/bin/sh` inside the env on pipes,
+do `cd /tmp; export FOO=…; mkdir; write a file` through it, snapshot, **destroy
+the original env**, restore into a fresh one, and query the same shell:
+
+```
+[before] pid=8 pwd=/tmp foo=treeenv_bar
+[after ] pid=8 pwd=/tmp foo=treeenv_bar file=hello-from-shell   -> PASS
+```
+
+All three state layers survived: the **same process** (pid 8 preserved by CRIU
+in the container pid-ns), its **in-memory shell state** (cwd + exported env var),
+and the **filesystem** (the written file, via the btrfs branch). So TreeEnv's
+CRIU(process+memory) + btrfs(filesystem) pair is already a general-environment
+checkpointer; the Python REPL is just one backend. To make it Terminal-Bench-
+shaped (gym #4) needs: a persistent pipe-shell backend exposing `run_command`,
+a fuller base rootfs (current one already has `sh`+`mkdir`/`touch`/`cat`/`ls`/
+`rm`; add `bash` + task tools), and a reward = run the task's test. C/Rs cleanly:
+FS ops, cwd/env/vars, in-container background services (own net-ns → listening
+sockets dump). Caveats: external network connections (snapshot at turn
+boundaries when idle); full PTY/job-control (vim/top) is the harder extension via
+CRIU external-tty handling. Observation while running this and the M34 probe:
+env **teardown (`destroy_env`) is slow enough to look like a hang** (process
+lingered after printing its result, on the final delete, 3×) — didn't affect any
+measurement, but "tens of ms per switch" (CLAUDE.md) means an unbounded teardown
+would matter; worth a focused check. Tool: `probe_shell_cr.py`.
