@@ -1,0 +1,3 @@
+[submodule "3rdparty/OS-Omni-V2"]
+	path = 3rdparty/OS-Omni-V2
+	url = git@github.com:killthefullmoon/OS-Omni-V2.git
