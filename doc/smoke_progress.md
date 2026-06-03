@@ -1759,3 +1759,43 @@ env **teardown (`destroy_env`) is slow enough to look like a hang** (process
 lingered after printing its result, on the final delete, 3×) — didn't affect any
 measurement, but "tens of ms per switch" (CLAUDE.md) means an unbounded teardown
 would matter; worth a focused check. Tool: `probe_shell_cr.py`.
+
+## Milestone 36 — end-to-end agentic-training simulation on real Terminal-Bench-2 ✓
+
+The capstone: drive real TB-2 agent trajectories through TreeEnv at RL-batch scale and
+verify the multiplexing is correct. Data (`prep_tbench_data.py`): prompts + base images
+from the `terminal-bench-2` repo (`instruction.md` + Dockerfile `FROM`); real per-step
+trajectories from `harborframework/terminal-bench-2-leaderboard` (Terminus2 runs) — each
+agent step gives the literal shell command (`tool_calls[].arguments.keystrokes`) and
+response length (`metrics.completion_tokens`). Built 50 tasks × 5 samples = 250 rollouts,
+1631 steps. (Sources surveyed but not used: `laude-institute/t-bench` / `ia03/terminal-bench`
+task defs; `Lite-Coder/LiteCoder-Terminal-SFT`, `zai-org/CC-Bench-trajectories` traces —
+none pair TB tasks with per-step commands AND per-step tokens; the leaderboard does.)
+
+Harness (`eval_terminal_bench.py`): per step, generation wait = tokens × TPOT(200 ms),
+batch 256; the command runs in a sandbox via `/v1/pool_step` with M=32 warm slots;
+samples share their task's base snapshot and identical Docker bases dedup → **5 shared
+base snapshots** across the 50 tasks. A per-sample journal (on FS) + step counter is the
+state oracle; a self-healing `/bin/sh` survives real commands that kill or hang it.
+Result (M=32): wall 440 s; warm_hit 13.7% (≈ M/N), cold_restore 1158, cold_new 250.
+
+| metric | value |
+|---|--:|
+| **state oracle** | **PASS — 0 / 1631** (state preserved + isolated across every switch) |
+| switch (CRIU restore) | p50 265 ms, mean 249, max 2099 |
+| exec (tool call) | p50 3.9 ms (warm/cold identical — tool path untouched) |
+| switch hidden in gen gap | 1631 / 1631 (100%) |
+| FS changes | 381 steps (23%), 66 distinct /app files created |
+| exit codes | 0=617, 1=582, 127=359 (real toolchains absent in the minimal bundle), 2=65, TIMEOUT=7 |
+
+Verdict: **what TreeEnv guarantees is provably correct** — each rollout's accumulated
+state (cwd, files, shell) is preserved and isolated across all cold_restore/warm_hit
+switches (journal integrity 0 fails; no cross-task `/app` leak — the 2 shared filenames
+are independent same-named files), the CRIU restore (~265 ms) is fully hidden in the
+generation gap, and exec is invariant warm vs cold. Command *success* depends on the
+sandbox image (file ops/sed/heredocs succeed; apt/Rscript/python3/git → 127), not on
+TreeEnv. A real bug the review caught: `/app` didn't exist in the bundle so agent
+file-writes failed silently → created+tracked `/app`, lifting exit-0 342→617 and
+FS-change 15%→23%. Caveat: TPOT=200 ms makes gaps huge (p50 72 s) so 100%-hidden is
+generous; at a realistic TPOT~20 ms the gap is still ~7 s ≫ 265 ms. Tools:
+`prep_tbench_data.py`, `eval_terminal_bench.py`; recipe `scripts/recipes/gym_terminal_bench.sh`.

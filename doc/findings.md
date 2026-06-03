@@ -70,3 +70,7 @@ clean results in `results.md`.
 - **SWE / coding** — edit_file + run_tests, execution reward, per-branch FS isolation. — `eval_swe.py`, M26.
 - **text2sql** — in-memory SQLite (a C-extension heap) survives CRIU. — `eval_sql.py`, M27.
 - **GB-class data agent** — per-turn breakdown; tool-call latency invariant. — `eval_per_turn.py`, M30.
+- **Terminal-Bench-2 (real traces)** — end-to-end RL-batch simulation: 50 prompts ×
+  5 samples = 250 rollouts of real Terminus2 trajectories; multiplexing-correctness
+  oracle PASS across 1631 switches, switch hidden in the generation gap. —
+  `eval_terminal_bench.py` + `prep_tbench_data.py`, M36.

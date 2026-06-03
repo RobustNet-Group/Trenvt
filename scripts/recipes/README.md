@@ -23,6 +23,7 @@ Captured results for all recipes live in [`doc/results.md`](../../doc/results.md
 | `gym_swe.sh` | coding (edit_file + run_tests) | execution reward + per-branch **btrfs FS isolation** (concurrent edits don't collide) |
 | `gym_sql.sh` | text2sql (`<sql>`) | in-memory SQLite (a C-extension heap) rebuilt then **survives CRIU**, result-set scored |
 | `gym_data_agent.sh` | GB-class data agent | **per-turn breakdown**: tool-call `exec` is invariant warm vs cold — TreeEnv never touches the tool path |
+| `gym_terminal_bench.sh` | **real Terminal-Bench-2 traces** (50 prompts × 5 samples = 250 rollouts) | end-to-end RL-batch simulation; **state-oracle PASS** across 1631 switches, switch hidden in the gen gap (needs network to build the dataset) |
 
 ## Comparison recipes (not gyms)
 
